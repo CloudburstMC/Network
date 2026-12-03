@@ -1,6 +1,7 @@
 /* Copyright 2026 CloudburstMC. Licensed under the Apache License, Version 2.0. */
 package org.cloudburstmc.netty.signaling.diagnostic;
 
+import org.cloudburstmc.netty.channel.nethernet.NetherNetConstants;
 import org.cloudburstmc.netty.signaling.admission.NativeHostIdentity;
 import org.cloudburstmc.netty.signaling.admission.VerifiedAdmission;
 import org.cloudburstmc.netty.signaling.control.AssistedJoin;
@@ -265,7 +266,8 @@ public final class NativeDiagnosticHostGate implements AutoCloseable {
                             PeerConnectionConfiguration.DEFAULT
                                     .withDisableAutoNegotiation(true)
                                     .withMtu(1248)
-                                    .withMaxMessageSize(MAX_MESSAGE_SIZE))
+                                    .withMaxMessageSize(MAX_MESSAGE_SIZE)
+                                    .withDataChannelDscp(NetherNetConstants.DATA_CHANNEL_DSCP))
                     .identity(new DtlsIdentity(identity.certificate(), identity.privateKey()))
                     .expiresAt(Instant.ofEpochMilli(claims.expiresAt()))
                     .initialize(peer -> initialize(session, peer))
@@ -367,7 +369,8 @@ public final class NativeDiagnosticHostGate implements AutoCloseable {
                                     .withEnableIceTcp(false)
                                     .withDisableAutoNegotiation(true)
                                     .withMtu(1248)
-                                    .withMaxMessageSize(MAX_MESSAGE_SIZE),
+                                    .withMaxMessageSize(MAX_MESSAGE_SIZE)
+                                    .withDataChannelDscp(NetherNetConstants.DATA_CHANNEL_DSCP),
                             Runnable::run,
                             identity.certificate(),
                             identity.privateKey());

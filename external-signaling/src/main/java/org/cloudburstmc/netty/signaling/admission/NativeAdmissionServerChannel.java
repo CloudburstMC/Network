@@ -260,7 +260,8 @@ public final class NativeAdmissionServerChannel extends AbstractServerChannel {
         return CompletableFuture.completedFuture(IceUdpMuxListener.Acceptance
                 .builder(a.remoteDescription(), a.localPassword())
                 .configuration(PeerConnectionConfiguration.DEFAULT.withDisableAutoNegotiation(true)
-                        .withMaxMessageSize(NetherNetConstants.MAX_ADVERTISED_MESSAGE_SIZE))
+                        .withMaxMessageSize(NetherNetConstants.MAX_ADVERTISED_MESSAGE_SIZE)
+                        .withDataChannelDscp(NetherNetConstants.DATA_CHANNEL_DSCP))
                 .identity(new DtlsIdentity(identity.certificate(), identity.privateKey()))
                 .initialize(peer -> initialize(reservation, a, peer, reservation.tuple()))
                 .expiresAt(Instant.ofEpochMilli(a.expiresAt()))
@@ -449,7 +450,8 @@ public final class NativeAdmissionServerChannel extends AbstractServerChannel {
                                                         .withPortRangeEnd(address.getPort())
                                                         .withDisableAutoNegotiation(true)
                                                         .withMaxMessageSize(
-                                                                NetherNetConstants.MAX_ADVERTISED_MESSAGE_SIZE),
+                                                                NetherNetConstants.MAX_ADVERTISED_MESSAGE_SIZE)
+                                                        .withDataChannelDscp(NetherNetConstants.DATA_CHANNEL_DSCP),
                                                 Runnable::run,
                                                 new tel.schich.libdatachannel.DtlsIdentity(
                                                         identity.certificate(),

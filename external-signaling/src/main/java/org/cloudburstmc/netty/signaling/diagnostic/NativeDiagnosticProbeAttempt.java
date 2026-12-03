@@ -1,6 +1,7 @@
 /* Copyright 2026 CloudburstMC. Licensed under the Apache License, Version 2.0. */
 package org.cloudburstmc.netty.signaling.diagnostic;
 
+import org.cloudburstmc.netty.channel.nethernet.NetherNetConstants;
 import org.cloudburstmc.netty.util.nethernet.EndpointAddress;
 import tel.schich.libdatachannel.*;
 import java.net.*;
@@ -277,7 +278,8 @@ public final class NativeDiagnosticProbeAttempt implements AutoCloseable {
                             .withEnableIceUdpMux(true)
                             .withDisableAutoNegotiation(true)
                             .withMtu(1248)
-                            .withMaxMessageSize(MAX_MESSAGE_SIZE);
+                            .withMaxMessageSize(MAX_MESSAGE_SIZE)
+                            .withDataChannelDscp(NetherNetConstants.DATA_CHANNEL_DSCP);
             PeerConnection nativePeer = PeerConnection.createPeer(configuration, Runnable::run);
             peer.set(nativePeer);
             check();

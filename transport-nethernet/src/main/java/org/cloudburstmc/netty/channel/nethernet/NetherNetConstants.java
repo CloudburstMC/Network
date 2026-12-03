@@ -76,6 +76,12 @@ public class NetherNetConstants {
     // SCTP Constants
     public static final int MAX_SCTP_MESSAGE_SIZE = 10000;
     public static final int MAX_ADVERTISED_MESSAGE_SIZE = 256 * 1024; // 256 KB
+    /**
+     * DSCP for data channel packets: best effort. libdatachannel's default, AF11, lands in the 802.11 background
+     * queue on access points that map DSCP by its top three bits (RFC 8325 sections 2.3 and 4.2.8), which starve it
+     * whenever other traffic shares the link.
+     */
+    public static final int DATA_CHANNEL_DSCP = 0;
     /** A segment's countdown header is one byte, so one message spans at most this many segments. */
     public static final int MAX_SEGMENTS = 256;
 

@@ -26,7 +26,8 @@ import java.util.Map;
 
 public class DefaultNetherChannelConfig extends DefaultChannelConfig {
     private volatile PeerConnectionConfiguration peerConnectionConfig = PeerConnectionConfiguration.DEFAULT
-            .withMaxMessageSize(NetherNetConstants.MAX_ADVERTISED_MESSAGE_SIZE);
+            .withMaxMessageSize(NetherNetConstants.MAX_ADVERTISED_MESSAGE_SIZE)
+            .withDataChannelDscp(NetherNetConstants.DATA_CHANNEL_DSCP);
     private volatile NetherChannelMetrics metrics;
 
     public DefaultNetherChannelConfig(Channel channel) {
@@ -74,13 +75,16 @@ public class DefaultNetherChannelConfig extends DefaultChannelConfig {
     }
 
     /**
-     * The transport's message size limit stands unless the configuration names its own, since a
-     * configuration built from the binding's default would otherwise quietly shrink it.
+     * The transport's message size limit and DSCP stand unless the configuration names its own, since a
+     * configuration built from the binding's default would otherwise quietly replace them.
      */
     void setPeerConnectionConfig(PeerConnectionConfiguration peerConnectionConfig) {
         if (peerConnectionConfig.maxMessageSize() == PeerConnectionConfiguration.DEFAULT.maxMessageSize()) {
             peerConnectionConfig =
                     peerConnectionConfig.withMaxMessageSize(NetherNetConstants.MAX_ADVERTISED_MESSAGE_SIZE);
+        }
+        if (peerConnectionConfig.dataChannelDscp() == PeerConnectionConfiguration.DEFAULT.dataChannelDscp()) {
+            peerConnectionConfig = peerConnectionConfig.withDataChannelDscp(NetherNetConstants.DATA_CHANNEL_DSCP);
         }
         this.peerConnectionConfig = peerConnectionConfig;
     }
