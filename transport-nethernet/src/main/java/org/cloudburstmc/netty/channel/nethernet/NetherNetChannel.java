@@ -53,7 +53,10 @@ import java.net.URI;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.time.Duration;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.net.SocketAddress;
 import java.nio.ByteBuffer;
 import java.util.function.Consumer;
@@ -116,7 +119,11 @@ public abstract class NetherNetChannel extends AbstractChannel implements Transp
     /** See {@link #signaledAddress()}. */
     protected volatile SourcedAddress signaledAddress;
     /** See {@link #mediaAddress()}. */
-    private volatile SourcedAddress mediaAddress = SourcedAddress.unknown();
+    private final AtomicReference<SourcedAddress> mediaAddress = new AtomicReference<>(SourcedAddress.unknown());
+    /** How often a channel still on a TURN relay, or on no pair, reads the pair again. */
+    private static final long PAIR_RECHECK_INTERVAL_NANOS = TimeUnit.MILLISECONDS.toNanos(250);
+    /** When {@link #moveOffRelay()} may next read the pair, as {@link System#nanoTime()}. */
+    private final AtomicLong nextPairRecheck = new AtomicLong(System.nanoTime());
     /** The PROXY protocol relays on the ICE port, which every peer there comes through, or null when none are set. */
     protected volatile @Nullable IceProxyProtocol iceRelays;
     /** See {@link NetherChannelOption#NETHER_SERVER_PREFER_PROXIED_ADDRESS}. */
@@ -327,20 +334,82 @@ public abstract class NetherNetChannel extends AbstractChannel implements Transp
      */
     protected @Nullable Path adoptSelectedPath() {
         Path path = selectedPath();
+        SourcedAddress media = mediaOf(path);
+        if (media != null) {
+            this.mediaAddress.set(media);
+            reportMediaAddress();
+        }
+        return path;
+    }
+
+    /** Moves the remote address onto what {@link #reportedAddress()} makes of the media address. */
+    private void reportMediaAddress() {
+        // A network id names the peer rather than a place, so it stays
+        if (this.remoteAddress instanceof InetSocketAddress) {
+            this.remoteAddress = currentReported().address();
+        }
+    }
+
+    /** The pair's remote side and how it reaches this side, or null when there is no resolved one. */
+    private @Nullable SourcedAddress mediaOf(@Nullable Path path) {
         InetSocketAddress remote = path == null ? null : path.remote();
         if (remote == null || remote.isUnresolved()) {
-            return path;
+            return null;
         }
         // Taken now, while the relay's flow is fresh, as libjuice forgets a quiet one
         InetSocketAddress via = relayOf(remote);
         AddressSource source = isRelay(path) ? AddressSource.TURN
                 : via != null ? AddressSource.ICE_PROXY_PROTOCOL : AddressSource.ICE;
-        this.mediaAddress = new SourcedAddress(remote, source, via);
-        // A network id names the peer rather than a place, so it stays
-        if (this.remoteAddress instanceof InetSocketAddress) {
-            this.remoteAddress = reportedAddress().address();
+        return new SourcedAddress(remote, source, via);
+    }
+
+    /**
+     * Takes the selected pair again when the one the channel went active with is not
+     * {@linkplain #isFinal final} and the new one {@linkplain #reachesPeer reaches the peer}.
+     * libdatachannel says nothing when the pair changes, so this reads it when the address is read,
+     * at most every {@link #PAIR_RECHECK_INTERVAL_NANOS}.
+     */
+    private void moveOffRelay() {
+        SourcedAddress taken = this.mediaAddress.get();
+        // Before channelActive the address is the signaled one on purpose, and the pair is taken as it goes active
+        if (isFinal(taken) || !isActive()) {
+            return;
         }
-        return path;
+        long now = System.nanoTime();
+        long next = this.nextPairRecheck.get();
+        if (now - next < 0 || !this.nextPairRecheck.compareAndSet(next, now + PAIR_RECHECK_INTERVAL_NANOS)) {
+            return;
+        }
+        Path path = selectedPath();
+        SourcedAddress media = mediaOf(path);
+        if (media != null && reachesPeer(media, this.iceRelays != null)
+                && this.mediaAddress.compareAndSet(taken, media)) {
+            reportMediaAddress();
+            log.debug("Moved off {} onto the pair {}", taken, path);
+        }
+    }
+
+    /**
+     * Whether a pair taken already stays for the channel's life. Only one through a TURN relay, or
+     * no pair at all, gives way: a client that also offers its relay often nominates it first, as
+     * the checks through it come back first, and a direct pair a moment later.
+     */
+    static boolean isFinal(SourcedAddress taken) {
+        return taken.source() != AddressSource.TURN && taken.source() != AddressSource.UNKNOWN;
+    }
+
+    /**
+     * Whether a pair reaches the peer itself, so a pair that is not {@linkplain #isFinal final}
+     * gives way to it. Behind PROXY protocol relays every peer comes through one, so a pair whose
+     * relay is not known names the relay: {@link #reported} still reports one taken as the channel
+     * goes active, but a channel never moves onto one. Whatever reaches the peer is final, so a
+     * channel moves at most once.
+     *
+     * @param behindIceRelays Whether PROXY protocol relays sit on the ICE port
+     */
+    static boolean reachesPeer(SourcedAddress media, boolean behindIceRelays) {
+        return media.source() == AddressSource.ICE_PROXY_PROTOCOL
+                || (media.source() == AddressSource.ICE && !behindIceRelays);
     }
 
     /** The PROXY protocol relay that brought the peer, or null when none did or the lookup failed. */
@@ -377,11 +446,13 @@ public abstract class NetherNetChannel extends AbstractChannel implements Transp
     }
 
     /**
-     * The selected pair's remote side, as taken when the channel went active.
-     * {@link AddressSource#UNKNOWN} before then, or when ICE reported none.
+     * The selected pair's remote side, as taken when the channel went active, or later once ICE
+     * moved off a TURN relay onto a direct pair. {@link AddressSource#UNKNOWN} before then, or when
+     * ICE reported none.
      */
     public SourcedAddress mediaAddress() {
-        return this.mediaAddress;
+        moveOffRelay();
+        return this.mediaAddress.get();
     }
 
     /**
@@ -389,7 +460,13 @@ public abstract class NetherNetChannel extends AbstractChannel implements Transp
      * keeps that as its remote address, and this says where the peer turned out to be.
      */
     public SourcedAddress reportedAddress() {
-        return reported(this.signaledAddress, this.mediaAddress, this.preferProxiedAddress);
+        moveOffRelay();
+        return currentReported();
+    }
+
+    /** {@link #reportedAddress()} without first looking for a direct pair. */
+    private SourcedAddress currentReported() {
+        return reported(this.signaledAddress, this.mediaAddress.get(), this.preferProxiedAddress);
     }
 
     /** See {@link #remoteAddress()}. */
@@ -968,11 +1045,13 @@ public abstract class NetherNetChannel extends AbstractChannel implements Transp
      * the host. Which candidates are relays is the peer's own claim, so a peer can always choose that
      * address, and a LAN datagram's source, which anyone can forge, is never kept. A server can report
      * a trusted signaling proxy's address instead, see
-     * {@link NetherChannelOption#NETHER_SERVER_PREFER_PROXIED_ADDRESS}. The pair is taken once, so a
-     * later renomination does not move it. {@link #reportedAddress()} says which this is.
+     * {@link NetherChannelOption#NETHER_SERVER_PREFER_PROXIED_ADDRESS}. The pair is taken as the
+     * channel goes active, and again only when ICE moves off a TURN relay onto a direct pair, so any
+     * other renomination does not move it. {@link #reportedAddress()} says which this is.
      */
     @Override
     public SocketAddress remoteAddress() {
+        moveOffRelay();
         // AbstractChannel caches the first read, which an initializer makes before ICE connects
         return this.remoteAddress;
     }
