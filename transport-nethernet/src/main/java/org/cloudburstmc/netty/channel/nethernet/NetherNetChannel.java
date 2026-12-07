@@ -53,10 +53,7 @@ import java.net.URI;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.time.Duration;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
 import java.net.SocketAddress;
 import java.nio.ByteBuffer;
 import java.util.function.Consumer;
@@ -118,12 +115,8 @@ public abstract class NetherNetChannel extends AbstractChannel implements Transp
     protected volatile SocketAddress localAddress;
     /** See {@link #signaledAddress()}. */
     protected volatile SourcedAddress signaledAddress;
-    /** See {@link #mediaAddress()}. */
-    private final AtomicReference<SourcedAddress> mediaAddress = new AtomicReference<>(SourcedAddress.unknown());
-    /** How often a channel still on a TURN relay, or on no pair, reads the pair again. */
-    private static final long PAIR_RECHECK_INTERVAL_NANOS = TimeUnit.MILLISECONDS.toNanos(250);
-    /** When {@link #moveOffRelay()} may next read the pair, as {@link System#nanoTime()}. */
-    private final AtomicLong nextPairRecheck = new AtomicLong(System.nanoTime());
+    /** See {@link #mediaAddress()}. Written on the event loop only. */
+    private volatile SourcedAddress mediaAddress = SourcedAddress.unknown();
     /** The PROXY protocol relays on the ICE port, which every peer there comes through, or null when none are set. */
     protected volatile @Nullable IceProxyProtocol iceRelays;
     /** See {@link NetherChannelOption#NETHER_SERVER_PREFER_PROXIED_ADDRESS}. */
@@ -213,6 +206,28 @@ public abstract class NetherNetChannel extends AbstractChannel implements Transp
         });
     }
 
+    /**
+     * Follows the pair ICE selects, so the channel can {@linkplain #moveOffRelay move off a TURN
+     * relay}. Call it once per peer connection, as {@link #registerMetrics}.
+     */
+    protected void followSelectedPair(PeerConnection peer) {
+        if (peer == null) {
+            return;
+        }
+        peer.onSelectedCandidatePairChange.register((p, pair) -> {
+            // Nothing is active before registration, and activating reads the pair itself
+            if (!isRegistered()) {
+                return;
+            }
+            Path path = pathOf(pair);
+            try {
+                eventLoop().execute(() -> moveOffRelay(path));
+            } catch (RejectedExecutionException shutDown) {
+                // Closed, so where the peer is no longer matters
+            }
+        });
+    }
+
     @Override
     public long getPing() {
         PeerConnection peer = this.peerConnection;
@@ -253,11 +268,14 @@ public abstract class NetherNetChannel extends AbstractChannel implements Transp
             return null;
         }
         try {
-            CandidatePair pair = peer.selectedCandidatePair();
-            return new Path(pair.local(), pair.localType(), pair.remote(), pair.remoteType());
+            return pathOf(peer.selectedCandidatePair());
         } catch (Exception notConnected) {
             return null;
         }
+    }
+
+    private static Path pathOf(CandidatePair pair) {
+        return new Path(pair.local(), pair.localType(), pair.remote(), pair.remoteType());
     }
 
     /**
@@ -336,7 +354,7 @@ public abstract class NetherNetChannel extends AbstractChannel implements Transp
         Path path = selectedPath();
         SourcedAddress media = mediaOf(path);
         if (media != null) {
-            this.mediaAddress.set(media);
+            this.mediaAddress = media;
             reportMediaAddress();
         }
         return path;
@@ -346,7 +364,7 @@ public abstract class NetherNetChannel extends AbstractChannel implements Transp
     private void reportMediaAddress() {
         // A network id names the peer rather than a place, so it stays
         if (this.remoteAddress instanceof InetSocketAddress) {
-            this.remoteAddress = currentReported().address();
+            this.remoteAddress = reportedAddress().address();
         }
     }
 
@@ -364,26 +382,20 @@ public abstract class NetherNetChannel extends AbstractChannel implements Transp
     }
 
     /**
-     * Takes the selected pair again when the one the channel went active with is not
-     * {@linkplain #isFinal final} and the new one {@linkplain #reachesPeer reaches the peer}.
-     * libdatachannel says nothing when the pair changes, so this reads it when the address is read,
-     * at most every {@link #PAIR_RECHECK_INTERVAL_NANOS}.
+     * Takes a pair ICE selected after the channel went active, when the one taken then is not
+     * {@linkplain #isFinal final} and the new one {@linkplain #reachesPeer reaches the peer}. Event
+     * loop only, which orders it with {@link #adoptSelectedPath()}: a pair selected before that is
+     * the one it reads.
      */
-    private void moveOffRelay() {
-        SourcedAddress taken = this.mediaAddress.get();
+    private void moveOffRelay(Path path) {
+        SourcedAddress taken = this.mediaAddress;
         // Before channelActive the address is the signaled one on purpose, and the pair is taken as it goes active
         if (isFinal(taken) || !isActive()) {
             return;
         }
-        long now = System.nanoTime();
-        long next = this.nextPairRecheck.get();
-        if (now - next < 0 || !this.nextPairRecheck.compareAndSet(next, now + PAIR_RECHECK_INTERVAL_NANOS)) {
-            return;
-        }
-        Path path = selectedPath();
         SourcedAddress media = mediaOf(path);
-        if (media != null && reachesPeer(media, this.iceRelays != null)
-                && this.mediaAddress.compareAndSet(taken, media)) {
+        if (media != null && reachesPeer(media, this.iceRelays != null)) {
+            this.mediaAddress = media;
             reportMediaAddress();
             log.debug("Moved off {} onto the pair {}", taken, path);
         }
@@ -451,8 +463,7 @@ public abstract class NetherNetChannel extends AbstractChannel implements Transp
      * ICE reported none.
      */
     public SourcedAddress mediaAddress() {
-        moveOffRelay();
-        return this.mediaAddress.get();
+        return this.mediaAddress;
     }
 
     /**
@@ -460,13 +471,7 @@ public abstract class NetherNetChannel extends AbstractChannel implements Transp
      * keeps that as its remote address, and this says where the peer turned out to be.
      */
     public SourcedAddress reportedAddress() {
-        moveOffRelay();
-        return currentReported();
-    }
-
-    /** {@link #reportedAddress()} without first looking for a direct pair. */
-    private SourcedAddress currentReported() {
-        return reported(this.signaledAddress, this.mediaAddress.get(), this.preferProxiedAddress);
+        return reported(this.signaledAddress, this.mediaAddress, this.preferProxiedAddress);
     }
 
     /** See {@link #remoteAddress()}. */
@@ -1003,6 +1008,7 @@ public abstract class NetherNetChannel extends AbstractChannel implements Transp
         peer.onStateChange.deregisterAll();
         peer.onIceStateChange.deregisterAll();
         peer.onGatheringStateChange.deregisterAll();
+        peer.onSelectedCandidatePairChange.deregisterAll();
         peer.onSignalingStateChange.deregisterAll();
         peer.onDataChannel.deregisterAll();
         peer.onTrack.deregisterAll();
@@ -1051,7 +1057,6 @@ public abstract class NetherNetChannel extends AbstractChannel implements Transp
      */
     @Override
     public SocketAddress remoteAddress() {
-        moveOffRelay();
         // AbstractChannel caches the first read, which an initializer makes before ICE connects
         return this.remoteAddress;
     }
