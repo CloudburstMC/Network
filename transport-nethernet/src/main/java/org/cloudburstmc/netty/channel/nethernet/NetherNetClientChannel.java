@@ -261,6 +261,7 @@ public class NetherNetClientChannel extends NetherNetChannel {
         peerConnection = PeerConnection.createPeer(rtcConfig);
         remoteCandidates = RemoteCandidates.client(peerConnection, connectionId);
         registerMetrics(peerConnection);
+        followSelectedPair(peerConnection);
 
         // Registering is what arms the native callback, so it must happen before anything can fire it
         peerConnection.onLocalCandidate.register((peer, candidate, mediaId) -> {

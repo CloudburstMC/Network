@@ -168,6 +168,49 @@ class RemoteAddressTest {
         assertEquals(media, NetherNetChannel.reported(SourcedAddress.unknown(), media, false));
     }
 
+    /**
+     * A client that also offers its TURN relay often nominates it first and a direct pair a moment
+     * later. Behind MCXboxBroadcast the signaled address is its own loopback POST, so the player
+     * stayed at 127.0.0.1 until the channel took the direct pair.
+     */
+    @Test
+    void onlyARelayOrNoPairGivesWay() {
+        assertFalse(NetherNetChannel.isFinal(new SourcedAddress(TURN, AddressSource.TURN, null)));
+        assertFalse(NetherNetChannel.isFinal(SourcedAddress.unknown()));
+        assertTrue(NetherNetChannel.isFinal(new SourcedAddress(PLAYER, AddressSource.ICE, null)));
+        assertTrue(NetherNetChannel.isFinal(new SourcedAddress(PLAYER, AddressSource.ICE_PROXY_PROTOCOL, TURN)));
+    }
+
+    @Test
+    void aDirectPairReachesThePeerAndARelayDoesNot() {
+        SourcedAddress turn = new SourcedAddress(TURN, AddressSource.TURN, null);
+        SourcedAddress relayed = new SourcedAddress(PLAYER, AddressSource.ICE_PROXY_PROTOCOL, TURN);
+        for (boolean behindIceRelays : List.of(false, true)) {
+            assertFalse(NetherNetChannel.reachesPeer(turn, behindIceRelays), "behind relays: " + behindIceRelays);
+            assertTrue(NetherNetChannel.reachesPeer(relayed, behindIceRelays), "behind relays: " + behindIceRelays);
+        }
+        assertTrue(NetherNetChannel.reachesPeer(new SourcedAddress(PLAYER, AddressSource.ICE, null), false));
+    }
+
+    /** Behind PROXY protocol relays on the ICE port, a pair whose relay is not known names the relay. */
+    @Test
+    void behindIceRelaysAPairWithoutItsRelayDoesNotReachThePeer() {
+        assertFalse(NetherNetChannel.reachesPeer(new SourcedAddress(PLAYER, AddressSource.ICE, null), true));
+    }
+
+    /** A channel moves at most once: whatever it moves onto never gives way again. */
+    @Test
+    void whatReachesThePeerIsFinal() {
+        for (AddressSource source : AddressSource.values()) {
+            SourcedAddress media = new SourcedAddress(PLAYER, source, null);
+            for (boolean behindIceRelays : List.of(false, true)) {
+                if (NetherNetChannel.reachesPeer(media, behindIceRelays)) {
+                    assertTrue(NetherNetChannel.isFinal(media), source.name());
+                }
+            }
+        }
+    }
+
     @Test
     void neverHoldsANullAddress() {
         assertThrows(NullPointerException.class, () -> new SourcedAddress(null, AddressSource.ICE, null));

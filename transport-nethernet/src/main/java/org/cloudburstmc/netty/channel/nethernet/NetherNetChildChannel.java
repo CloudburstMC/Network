@@ -64,6 +64,7 @@ public class NetherNetChildChannel extends NetherNetChannel {
         this.peerConnection = peerConnection;
         this.config = new DefaultNetherChannelConfig(this);
         registerMetrics(peerConnection);
+        followSelectedPair(peerConnection);
     }
 
     /** The data channels the remote opened so far. Guarded by this. */
