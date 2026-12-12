@@ -140,6 +140,56 @@ public class NetherNetDiscoveryTest {
         }
     }
 
+    /** Netty reads 2048 bytes of a datagram by default, and an offer from a host with many interfaces is longer. */
+    @Test
+    void aSignalLongerThanTheDefaultDatagramBufferArrivesWhole() throws Exception {
+        String offer = longOffer(40);
+        BlockingQueue<String> offers = new LinkedBlockingQueue<>();
+        NetherNetDiscovery server = new NetherNetDiscovery(1);
+        NetherNetDiscovery client = new NetherNetDiscovery(2);
+        try {
+            server.setNewConnectionHandler((connectionId, remoteNetworkId, sdp, address, player) -> offers.add(sdp));
+            server.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
+            client.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
+
+            client.sendSignal(server.localAddress(), 1, NetherNetConstants.buildSignalConnectRequest("7", offer));
+
+            assertEquals(offer, offers.poll(5, TimeUnit.SECONDS));
+        } finally {
+            server.close();
+            client.close();
+        }
+    }
+
+    /** iOS hosts declare a shorter length than they send, leaving out the end of their answer. */
+    @Test
+    void aSignalDeclaredShorterThanItIsArrivesWhole() throws Exception {
+        String offer = longOffer(2);
+        String signal = NetherNetConstants.buildSignalConnectRequest("7", offer);
+        byte[] signalBytes = signal.getBytes(StandardCharsets.UTF_8);
+        BlockingQueue<String> offers = new LinkedBlockingQueue<>();
+        NetherNetDiscovery server = new NetherNetDiscovery(1);
+        try (DatagramSocket peer = new DatagramSocket(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0))) {
+            server.setNewConnectionHandler((connectionId, remoteNetworkId, sdp, address, player) -> offers.add(sdp));
+            server.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
+
+            ByteBuf packet = Unpooled.buffer();
+            packet.writeShortLE(NetherNetConstants.ID_DISCOVERY_MESSAGE);
+            packet.writeLongLE(2); // Sender
+            packet.writeZero(8); // Padding
+            packet.writeLongLE(1); // Recipient
+            packet.writeIntLE(signalBytes.length - 40);
+            packet.writeBytes(signalBytes);
+            byte[] encrypted = NetherNetConstants.encryptDiscoveryPacket(packet);
+            packet.release();
+            peer.send(new DatagramPacket(encrypted, encrypted.length, server.localAddress()));
+
+            assertEquals(offer, offers.poll(5, TimeUnit.SECONDS));
+        } finally {
+            server.close();
+        }
+    }
+
     @Test
     void aLongSignalDeclaresTheLengthBdsDoes() throws Exception {
         String signal = NetherNetConstants.buildSignalConnectRequest("7", longOffer());
@@ -165,8 +215,12 @@ public class NetherNetDiscoveryTest {
 
     /** An offer listing as many candidates as a host with VPNs and container bridges does. */
     private static String longOffer() {
+        return longOffer(20);
+    }
+
+    private static String longOffer(int candidates) {
         StringBuilder offer = new StringBuilder("v=0\r\ns=-\r\nt=0 0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n");
-        for (int i = 0; i < 20; i++) {
+        for (int i = 0; i < candidates; i++) {
             offer.append("a=candidate:").append(1000000 + i).append(" 1 udp 2122194687 10.0.0.").append(i)
                     .append(" 40000 typ host generation 0 network-id ").append(i).append("\r\n");
         }
