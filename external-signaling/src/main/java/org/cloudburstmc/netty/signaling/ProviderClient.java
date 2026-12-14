@@ -54,8 +54,7 @@ public final class ProviderClient implements AutoCloseable {
         AUTO
     }
 
-    private static final String CONNECTIVITY_EXTENSION = "dev.opencollab.nxs.connectivity";
-    private static final long DIAGNOSTIC_VALIDITY_MILLIS = 300000;
+    static final String CONNECTIVITY_EXTENSION = "dev.opencollab.nxs.connectivity";
     /** A provider cannot hold a host back for longer than this at a time. */
     private static final long MAX_RETRY_AFTER_SECONDS = 86400;
     /** Failed check-ins and reports wait this long, doubling with each further failure up to the cap. */
@@ -574,8 +573,10 @@ public final class ProviderClient implements AutoCloseable {
             long deadlineNanos,
             long expiresAt) {}
 
-    private record StartupDiagnosticWindow(
-            String incarnation, long deadlineNanos, Long feedbackAtNanos, boolean feedbackAttempted) {}
+    private enum HeartbeatReason {
+        REGULAR,
+        STARTUP_FEEDBACK
+    }
 
     private volatile AssistedAuthority assistedAuthority;
     private volatile boolean assistedMode;
@@ -800,21 +801,15 @@ public final class ProviderClient implements AutoCloseable {
         if (closed || !started) {
             return;
         }
-        boolean feedbackOnly = false;
         try {
             long now = System.nanoTime();
-            boolean checkInDue = now >= nextHeartbeat || candidatesChanged() || statusChanged();
-            boolean feedbackDue = startupDiagnosticFeedbackDue(now);
-            if (checkInDue || feedbackDue) {
-                feedbackOnly = feedbackDue && !checkInDue;
-                heartbeat(feedbackOnly);
+            if (now >= nextHeartbeat || candidatesChanged() || statusChanged()) {
+                heartbeat();
+            } else if (startupDiagnosticFeedbackDue(now)) {
+                heartbeat(HeartbeatReason.STARTUP_FEEDBACK);
             }
-        } catch (Exception e) {
-            if (feedbackOnly) {
-                diagnostics.failed(ProviderLog.Operation.CONNECTIVITY, safeFailure(e));
-            } else {
-                heartbeatFailed(e);
-            }
+        } catch (Exception failure) {
+            heartbeatFailed(failure);
         }
         if (startupDiagnosticWindow != null && diagnosticInstalledSnapshot != null
                 && (diagnosticInstalledDeadline - System.nanoTime() <= 0
@@ -1291,21 +1286,18 @@ public final class ProviderClient implements AutoCloseable {
     }
 
     private void heartbeat() throws Exception {
-        heartbeat(false);
+        heartbeat(HeartbeatReason.REGULAR);
     }
 
-    private void heartbeat(boolean feedbackOnly) throws Exception {
+    private void heartbeat(HeartbeatReason reason) throws Exception {
         if (startupDiagnosticFeedbackDue(System.nanoTime())) {
-            var window = startupDiagnosticWindow;
-            startupDiagnosticWindow = new StartupDiagnosticWindow(
-                    window.incarnation(), window.deadlineNanos(), null, true);
+            // A regular check-in at the feedback deadline also consumes the hint.
+            startupDiagnosticWindow.markFeedbackAttempted();
         }
         if (state.has("pendingWebSocketOperation")) {
+            reason = HeartbeatReason.REGULAR;
             assistedAuthority = null;
-            // An ambiguous send may have outlived its native mapping. Recover the existing
-            // registration
-            // before issuing fresh state; do not replay expired profile bytes or stall until
-            // process restart.
+            // Recover the registration before publishing a fresh profile after an ambiguous send.
             disableDiagnosticAdmission();
             if (websocket != null) {
                 websocket.close();
@@ -1318,314 +1310,339 @@ public final class ProviderClient implements AutoCloseable {
             published = null;
             installKeys();
         }
-        // Key delivery and local diagnostic installation can need an immediate second exchange.
+        // Only the initial feedback request is optional. Each follow-up carries required state.
         for (int exchange = 0; exchange < 3; exchange++) {
             try {
-                JsonObject body = new JsonObject(), profile = null;
-                ProviderTransport.HostProfileSnapshot profileSnapshot = null,
-                        diagnosticSnapshot = null;
-            if (installedKeyId != null && hostState.equals("serving")) {
-                    try {
-                        profileSnapshot =
-                                transport
-                                        .captureHostProfile()
-                                        .toCompletableFuture()
-                                        .get(10, TimeUnit.SECONDS);
-                        profileSnapshot.requireCurrent();
-                        profile = profileSnapshot.profile();
-                        updateAssistedMode(profileSnapshot);
-                        if (assistedMode) {
-                            if (!transport.supportsAssistedJoins()) {
-                                throw new IOException("Assisted transport unavailable");
-                            }
-                            var families = new JsonArray();
-                            profileSnapshot.assistedFamilies().stream().sorted().forEach(families::add);
-                            profile.getAsJsonObject("statelessAdmission").add("assistedFamilies", families);
-                        }
-                        if (config.diagnosticAdmission()) {
-                            if (!transport.supportsDiagnosticAdmission()) {
-                                throw new IOException("Diagnostic transport unavailable");
-                            }
-                            if (diagnosticProfile(profileSnapshot)) {
-                                diagnosticSnapshot = profileSnapshot;
-                            } else {
-                                disableDiagnosticAdmission();
-                            }
-                        }
-                    } catch (Exception unavailable) {
-                        disableDiagnosticAdmission();
-                        throw unavailable;
-                }
-                if (!profile.equals(lastProfile)) {
-                    body.add("hostProfile", profile);
-                } else if (profileRevision != null) {
-                    body.addProperty("hostProfileRevision", profileRevision);
-                }
-            } else if (profileRevision != null) {
-                body.addProperty("hostProfileRevision", profileRevision);
-            }
-            // The active epoch changes only with a matching profile
-            if (installedKeyId != null && (body.has("hostProfile") || installedKeyId.equals(publishedKeyId))) {
-                JsonArray installed = new JsonArray();
-                for (JsonElement key : state.getAsJsonArray("ticketKeys")) {
-                    installed.add(key.getAsJsonObject().get("keyId"));
-                }
-                body.add("installedAdmissionKeyIds", installed);
-            }
-            if (state.has("keyRequestId")) {
-                body.add("admissionKeyRequestId", state.get("keyRequestId"));
-            }
-            Health health = healthSupplier.get();
-                body.addProperty(
-                        "acceptingPlayers",
-                        health.acceptingPlayers()
-                                && installedKeyId != null
-                                && hostState.equals("serving"));
-                JsonObject extensions = heartbeatExtensions.deepCopy();
-                boolean diagnosticsAdvertised =
-                        diagnosticSnapshot != null
-                                && diagnosticInstallationCurrent(diagnosticSnapshot);
-                if (profileSnapshot != null && profileSnapshot.candidateRevision() > 0) {
-                    profileSnapshot.requireCurrent();
-                    var data = new JsonObject();
-                    data.addProperty("diagnostics", diagnosticsAdvertised);
-                    if (config.diagnosticAdmission()) {
-                        data.addProperty("startupDiagnostics", true);
-                    }
-                    data.addProperty("candidateRevision", profileSnapshot.candidateRevision());
-                    JsonArray probes = profileSnapshot.probeCandidates();
-                    if (!probes.equals(profile.getAsJsonArray("candidates"))) {
-                        data.add("probeCandidates", probes);
-                    }
-                    boolean reflexive = profile.getAsJsonArray("candidates").asList().stream()
-                            .anyMatch(item -> "srflx".equals(item.getAsJsonObject().get("type").getAsString()));
-                    data.addProperty("method", reflexive ? "warm_stun" : config.connectivityMethod());
-                    var extension = new JsonObject();
-                    extension.addProperty("version", 1);
-                    extension.addProperty("critical", false);
-                    extension.add("data", data);
-                    extensions.add(CONNECTIVITY_EXTENSION, extension);
-                } else if (diagnosticSnapshot == null || diagnosticInstalledSnapshot != null) {
-                    disableDiagnosticAdmission();
-                }
-                if (!extensions.isEmpty()) {
-                    body.add("extensions", extensions);
-                }
-                ProtocolExtensions.validate(body);
-            body.addProperty("capacity", health.capacity());
-            body.add("connectedPlayers", JSON.toJsonTree(health.connectedPlayers()));
-            heartbeatSentAt = System.currentTimeMillis();
-            boolean gameOutcomes = config.gameOutcomes();
-            if (body.has("hostProfile") || !Objects.equals(lastReportedGameOutcomes, gameOutcomes)) {
-                body.addProperty("gameOutcomes", gameOutcomes ? "available" : "unavailable");
-            }
-            if (health.software() != null && (body.has("hostProfile") || lastReportedHealth == null
-                    || !health.software().equals(lastReportedHealth.software()))) {
-                body.add("software", JSON.toJsonTree(health.software()));
-            }
-            // Null clears a location an earlier configuration declared
-            if (body.has("hostProfile") || !locationReported) {
-                body.add("location", config.location() == null ? JsonNull.INSTANCE : config.location().toJson());
-            }
-            // Unconfigured, it is never sent
-            if (config.bedrockProtocols() != null && (body.has("hostProfile") || !bedrockProtocolsReported)) {
-                body.add("bedrockProtocols", config.bedrockProtocols().toJson());
-            }
-            ServerStatus status = null;
-            try {
-                status = currentStatus();
-                diagnostics.recovered(ProviderLog.Operation.SERVER_STATUS);
-                if (status != null) {
-                    body.add("serverStatus", JSON.toJsonTree(status));
-                }
-            } catch (RuntimeException failure) {
-                diagnostics.failed(ProviderLog.Operation.SERVER_STATUS, safeFailure(failure));
-            }
-            long requestStarted = System.nanoTime();
-                var captured = profileSnapshot;
-                JsonObject response =
-                        signed(
-                                "heartbeat",
-                                "POST",
-                                body,
-                                UUID.randomUUID().toString(),
-                                captured == null ? () -> {} : captured::requireCurrent,
-                                feedbackOnly && exchange == 0);
-                heartbeatFailures = 0;
-                long diagnosticSuccessNanos = System.nanoTime(),
-                        diagnosticSuccessMillis = System.currentTimeMillis();
-            ProtocolExtensions.validate(response);
-                boolean again = false;
-                if (profileSnapshot != null) {
-                    try {
-                        profileSnapshot.requireCurrent();
-                    } catch (ProviderTransport.HostProfileSnapshotChangedException replaced) {
-                        invalidatePublishedProfile();
-                        // The operation committed. Keep its keys and lease, but grant no authority
-                        // to stale endpoints.
-                        profileSnapshot = null;
-                        diagnosticSnapshot = null;
-                        again = true;
-                    } catch (RuntimeException unavailable) {
-                        invalidatePublishedProfile();
-                        throw unavailable;
-                    }
-                }
-                if (config.assistedJoins()) {
-                    assistedAuthority =
-                            assistedMode
-                                            && lastControlCarrier.equals("websocket")
-                                            && profileSnapshot != null
-                                            && health.acceptingPlayers()
-                                            && hostState.equals("serving")
-                                    ? new AssistedAuthority(
-                                            registration("instanceId"),
-                                            state.get("generation").getAsLong(),
-                                            profileSnapshot,
-                                            requestStarted + TimeUnit.MINUTES.toNanos(5),
-                                            heartbeatSentAt + 300000)
-                                    : null;
-                }
-            if (body.has("hostProfile")) {
-                if (!response.has("hostProfileRevision") || response.get("hostProfileRevision").isJsonNull()) {
-                    throw new IOException("Profile acknowledgement missing");
-                }
-                    publishedKeyId = profile.get("admissionKeyId").getAsString();
-                    if (profileSnapshot != null) {
-                        profileRevision = response.get("hostProfileRevision").getAsString();
-                        lastProfile = profile.deepCopy();
-                        published = PublishedEndpoints.of(profile);
-                        state.addProperty("profilePublishedAt", System.currentTimeMillis());
-                        save();
-                    }
-            } else if (profileRevision != null && !new JsonPrimitive(profileRevision).equals(response.get("hostProfileRevision"))) {
-                // The provider no longer holds the published profile, so send it in full
-                profileRevision = null;
-                published = null;
-                lastProfile = null;
-                again |= profileSnapshot != null;
-            }
-            if (response.has("admissionKey")) {
-                JsonObject key = response.remove("admissionKey").getAsJsonObject();
-                if (!state.has("keyRequestId") || !response.has("admissionKeyRequest") ||
-                        !state.get("keyRequestId").equals(response.getAsJsonObject("admissionKeyRequest").get("id")) ||
-                        !key.get("keyId").equals(response.getAsJsonObject("admissionKeyRequest").get("keyId"))) {
-                    throw new IOException("Unbound admission key response");
-                }
-                pendingAdmissionKey = key;
-                JsonElement pendingRequest = state.remove("keyRequestId");
-                try {
-                    installKeys();
-                } catch (Exception e) {
-                    // A key the transport will not take must not outlive this heartbeat, in memory or on disk
-                    pendingAdmissionKey = null;
-                    if (pendingRequest != null) {
-                        state.add("keyRequestId", pendingRequest);
-                    }
-                    throw e;
-                }
-                lastProfile = null;
-                again = true;
-            } else if (state.has("keyRequestId") && response.has("admissionKeyRequest") &&
-                    state.get("keyRequestId").equals(response.getAsJsonObject("admissionKeyRequest").get("id"))) {
-                // The provider confirms delivery but the one-time response was lost.
-                state.addProperty("keyRequestId", UUID.randomUUID().toString());
-                save();
-                again = true;
-            }
-            if (response.has("admissionKeyRetirements") && !response.getAsJsonArray("admissionKeyRetirements").isEmpty()) {
-                for (JsonElement retirement : response.getAsJsonArray("admissionKeyRetirements")) {
-                    for (JsonElement stored : state.getAsJsonArray("ticketKeys")) {
-                        JsonObject retired = retirement.getAsJsonObject(), key = stored.getAsJsonObject();
-                        if (retired.get("keyId").equals(key.get("keyId"))) {
-                            key.addProperty("retireAfter", Math.min(
-                                    key.has("retireAfter") ? key.get("retireAfter").getAsLong() : Long.MAX_VALUE,
-                                    retired.get("retireAfter").getAsLong()));
-                        }
-                    }
-                }
-                save();
-                installKeys();
-            }
-            if (response.has("checkIn")) {
-                CheckInSchedule schedule = CheckInSchedule.parse(response);
-                scheduledCheckIns = true;
-                minUpdateIntervalMs = schedule.minUpdateIntervalMillis();
-                nextHeartbeat = requestStarted + TimeUnit.MILLISECONDS.toNanos(schedule.afterMillis());
-            } else {
-                scheduledCheckIns = false;
-                nextHeartbeat = requestStarted + TimeUnit.MILLISECONDS.toNanos(intervalMs);
-            }
-            nextStatusUpdate = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(
-                    scheduledCheckIns ? minUpdateIntervalMs : intervalMs);
-            lastReportedStatus = status;
-            lastReportedHealth = health;
-            lastReportedGameOutcomes = gameOutcomes;
-            locationReported |= body.has("location");
-            bedrockProtocolsReported |= body.has("bedrockProtocols");
-            JsonElement available = response.get("operatorActionAvailable");
-            operatorActionAvailable = available != null && available.isJsonPrimitive()
-                    && available.getAsJsonPrimitive().isBoolean() && available.getAsBoolean();
-            lastHeartbeat = response.deepCopy();
-                if (profileSnapshot != null) {
-                    publishedProfileSnapshot = profileSnapshot;
-                    publishedCandidateRevision = profileSnapshot.candidateRevision();
-                    publishedCandidateVersion = profileSnapshot.publicationVersion();
-                    nextCandidateRefresh = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
-                    connectivity.published(profileSnapshot);
-                }
-                if (diagnosticSnapshot != null) {
-                    again |= updateDiagnosticAdmission(
-                            diagnosticSnapshot,
-                            response,
-                            diagnosticsAdvertised,
-                            requestStarted,
-                            diagnosticSuccessMillis,
-                            diagnosticSuccessNanos);
-                }
-                var ownedAssistance = assistedAuthority;
-                if (ownedAssistance != null) {
-                    long remaining =
-                            Math.max(0, ownedAssistance.deadlineNanos() - System.nanoTime());
-                    long lead = Math.min(TimeUnit.SECONDS.toNanos(60), remaining / 5);
-                    nextHeartbeat =
-                            Math.min(
-                                    nextHeartbeat,
-                                    Math.max(
-                                            System.nanoTime(),
-                                            ownedAssistance.deadlineNanos() - lead));
-                }
-                if (profileSnapshot != null) {
-                    reportConnectivityFeedback(profileSnapshot, response);
-                    profileSnapshot
-                            .requireCurrent(); // A host policy transition promptly republishes,
-                                               // even at the same candidate revision.
-                    if (config.assistedJoins()) {
-                        var latest =
-                                transport
-                                        .captureHostProfile()
-                                        .toCompletableFuture()
-                                        .get(10, TimeUnit.SECONDS);
-                        latest.requireCurrent();
-                        if (assistedNeeded(latest) != assistedMode) {
-                            again = true;
-                        }
-                    }
-                }
-            if (!again) {
+                boolean again = exchangeHeartbeat(reason);
+                if (!again) {
                     diagnostics.recovered(ProviderLog.Operation.STATUS);
-                return;
-            }
+                    return;
+                }
             } catch (ProviderTransport.HostProfileSnapshotChangedException replaced) {
                 invalidatePublishedProfile();
-                // An ambiguous carrier attempt must follow ordinary recovery before any fresh
-                // operation.
                 if (state.has("pendingWebSocketOperation")) {
                     break;
                 }
+            } catch (Exception failure) {
+                if (reason == HeartbeatReason.REGULAR) {
+                    throw failure;
+                }
+                diagnostics.failed(ProviderLog.Operation.CONNECTIVITY, safeFailure(failure));
+                return;
             }
+            reason = HeartbeatReason.REGULAR;
         }
         nextHeartbeat = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
+    }
+
+    /** Returns true when the provider needs an immediate confirmation or a fresh profile. */
+    private boolean exchangeHeartbeat(HeartbeatReason reason) throws Exception {
+        JsonObject body = new JsonObject();
+        JsonObject profile = null;
+        ProviderTransport.HostProfileSnapshot profileSnapshot = null;
+        ProviderTransport.HostProfileSnapshot diagnosticSnapshot = null;
+        if (installedKeyId != null && hostState.equals("serving")) {
+            try {
+                profileSnapshot =
+                        transport
+                                .captureHostProfile()
+                                .toCompletableFuture()
+                                .get(10, TimeUnit.SECONDS);
+                profileSnapshot.requireCurrent();
+                profile = profileSnapshot.profile();
+                updateAssistedMode(profileSnapshot);
+                if (assistedMode) {
+                    if (!transport.supportsAssistedJoins()) {
+                        throw new IOException("Assisted transport unavailable");
+                    }
+                    var families = new JsonArray();
+                    profileSnapshot.assistedFamilies().stream().sorted().forEach(families::add);
+                    profile.getAsJsonObject("statelessAdmission").add("assistedFamilies", families);
+                }
+                if (config.diagnosticAdmission()) {
+                    if (!transport.supportsDiagnosticAdmission()) {
+                        throw new IOException("Diagnostic transport unavailable");
+                    }
+                    if (diagnosticProfile(profileSnapshot)) {
+                        diagnosticSnapshot = profileSnapshot;
+                    } else {
+                        disableDiagnosticAdmission();
+                    }
+                }
+            } catch (Exception unavailable) {
+                disableDiagnosticAdmission();
+                throw unavailable;
+            }
+            if (!profile.equals(lastProfile)) {
+                body.add("hostProfile", profile);
+            } else if (profileRevision != null) {
+                body.addProperty("hostProfileRevision", profileRevision);
+            }
+        } else if (profileRevision != null) {
+            body.addProperty("hostProfileRevision", profileRevision);
+        }
+        // The active epoch changes only with a matching profile
+        if (installedKeyId != null && (body.has("hostProfile") || installedKeyId.equals(publishedKeyId))) {
+            JsonArray installed = new JsonArray();
+            for (JsonElement key : state.getAsJsonArray("ticketKeys")) {
+                installed.add(key.getAsJsonObject().get("keyId"));
+            }
+            body.add("installedAdmissionKeyIds", installed);
+        }
+        if (state.has("keyRequestId")) {
+            body.add("admissionKeyRequestId", state.get("keyRequestId"));
+        }
+        Health health = healthSupplier.get();
+        body.addProperty(
+                "acceptingPlayers",
+                health.acceptingPlayers()
+                        && installedKeyId != null
+                        && hostState.equals("serving"));
+        boolean diagnosticsAdvertised =
+                diagnosticSnapshot != null
+                        && diagnosticInstallationCurrent(diagnosticSnapshot);
+        addHeartbeatExtensions(body, profileSnapshot, profile, diagnosticsAdvertised);
+        body.addProperty("capacity", health.capacity());
+        body.add("connectedPlayers", JSON.toJsonTree(health.connectedPlayers()));
+        heartbeatSentAt = System.currentTimeMillis();
+        boolean gameOutcomes = config.gameOutcomes();
+        if (body.has("hostProfile") || !Objects.equals(lastReportedGameOutcomes, gameOutcomes)) {
+            body.addProperty("gameOutcomes", gameOutcomes ? "available" : "unavailable");
+        }
+        if (health.software() != null && (body.has("hostProfile") || lastReportedHealth == null
+                || !health.software().equals(lastReportedHealth.software()))) {
+            body.add("software", JSON.toJsonTree(health.software()));
+        }
+        // Null clears a location an earlier configuration declared
+        if (body.has("hostProfile") || !locationReported) {
+            body.add("location", config.location() == null ? JsonNull.INSTANCE : config.location().toJson());
+        }
+        // Unconfigured, it is never sent
+        if (config.bedrockProtocols() != null && (body.has("hostProfile") || !bedrockProtocolsReported)) {
+            body.add("bedrockProtocols", config.bedrockProtocols().toJson());
+        }
+        ServerStatus status = null;
+        try {
+            status = currentStatus();
+            diagnostics.recovered(ProviderLog.Operation.SERVER_STATUS);
+            if (status != null) {
+                body.add("serverStatus", JSON.toJsonTree(status));
+            }
+        } catch (RuntimeException failure) {
+            diagnostics.failed(ProviderLog.Operation.SERVER_STATUS, safeFailure(failure));
+        }
+        long requestStarted = System.nanoTime();
+        var captured = profileSnapshot;
+        RetryPolicy retry = reason == HeartbeatReason.STARTUP_FEEDBACK
+                ? RetryPolicy.SINGLE_ATTEMPT : RetryPolicy.STANDARD;
+        JsonObject response = signed(
+                "heartbeat", "POST", body, UUID.randomUUID().toString(),
+                captured == null ? () -> {} : captured::requireCurrent, retry);
+        heartbeatFailures = 0;
+        long diagnosticSuccessNanos = System.nanoTime();
+        long diagnosticSuccessMillis = System.currentTimeMillis();
+        ProtocolExtensions.validate(response);
+        boolean again = false;
+        if (profileSnapshot != null) {
+            try {
+                profileSnapshot.requireCurrent();
+            } catch (ProviderTransport.HostProfileSnapshotChangedException replaced) {
+                invalidatePublishedProfile();
+                // The operation committed. Keep its keys and lease, but grant no authority
+                // to stale endpoints.
+                profileSnapshot = null;
+                diagnosticSnapshot = null;
+                again = true;
+            } catch (RuntimeException unavailable) {
+                invalidatePublishedProfile();
+                throw unavailable;
+            }
+        }
+        if (config.assistedJoins()) {
+            assistedAuthority =
+                    assistedMode
+                                    && lastControlCarrier.equals("websocket")
+                                    && profileSnapshot != null
+                                    && health.acceptingPlayers()
+                                    && hostState.equals("serving")
+                            ? new AssistedAuthority(
+                                    registration("instanceId"),
+                                    state.get("generation").getAsLong(),
+                                    profileSnapshot,
+                                    requestStarted + TimeUnit.MINUTES.toNanos(5),
+                                    heartbeatSentAt + 300000)
+                            : null;
+        }
+        if (body.has("hostProfile")) {
+            if (!response.has("hostProfileRevision") || response.get("hostProfileRevision").isJsonNull()) {
+                throw new IOException("Profile acknowledgement missing");
+            }
+            publishedKeyId = profile.get("admissionKeyId").getAsString();
+            if (profileSnapshot != null) {
+                profileRevision = response.get("hostProfileRevision").getAsString();
+                lastProfile = profile.deepCopy();
+                published = PublishedEndpoints.of(profile);
+                state.addProperty("profilePublishedAt", System.currentTimeMillis());
+                save();
+            }
+        } else if (profileRevision != null && !new JsonPrimitive(profileRevision).equals(response.get("hostProfileRevision"))) {
+            // The provider no longer holds the published profile, so send it in full
+            profileRevision = null;
+            published = null;
+            lastProfile = null;
+            if (profileSnapshot != null) {
+                again = true;
+            }
+        }
+        boolean confirmKey = applyAdmissionKeyChanges(response);
+        if (confirmKey) {
+            again = true;
+        }
+        if (response.has("checkIn")) {
+            CheckInSchedule schedule = CheckInSchedule.parse(response);
+            scheduledCheckIns = true;
+            minUpdateIntervalMs = schedule.minUpdateIntervalMillis();
+            nextHeartbeat = requestStarted + TimeUnit.MILLISECONDS.toNanos(schedule.afterMillis());
+        } else {
+            scheduledCheckIns = false;
+            nextHeartbeat = requestStarted + TimeUnit.MILLISECONDS.toNanos(intervalMs);
+        }
+        nextStatusUpdate = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(
+                scheduledCheckIns ? minUpdateIntervalMs : intervalMs);
+        lastReportedStatus = status;
+        lastReportedHealth = health;
+        lastReportedGameOutcomes = gameOutcomes;
+        locationReported |= body.has("location");
+        bedrockProtocolsReported |= body.has("bedrockProtocols");
+        JsonElement available = response.get("operatorActionAvailable");
+        operatorActionAvailable = available != null && available.isJsonPrimitive()
+                && available.getAsJsonPrimitive().isBoolean() && available.getAsBoolean();
+        lastHeartbeat = response.deepCopy();
+        if (profileSnapshot != null) {
+            publishedProfileSnapshot = profileSnapshot;
+            publishedCandidateRevision = profileSnapshot.candidateRevision();
+            publishedCandidateVersion = profileSnapshot.publicationVersion();
+            nextCandidateRefresh = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+            connectivity.published(profileSnapshot);
+        }
+        if (diagnosticSnapshot != null) {
+            boolean confirmInstallation = updateDiagnosticAdmission(
+                    diagnosticSnapshot, response, diagnosticsAdvertised,
+                    requestStarted, diagnosticSuccessMillis, diagnosticSuccessNanos);
+            if (confirmInstallation) {
+                again = true;
+            }
+        }
+        var ownedAssistance = assistedAuthority;
+        if (ownedAssistance != null) {
+            long remaining =
+                    Math.max(0, ownedAssistance.deadlineNanos() - System.nanoTime());
+            long lead = Math.min(TimeUnit.SECONDS.toNanos(60), remaining / 5);
+            nextHeartbeat =
+                    Math.min(
+                            nextHeartbeat,
+                            Math.max(
+                                    System.nanoTime(),
+                                    ownedAssistance.deadlineNanos() - lead));
+        }
+        if (profileSnapshot != null) {
+            reportConnectivityFeedback(profileSnapshot, response);
+            // A policy transition can require publication even at the same candidate revision.
+            profileSnapshot.requireCurrent();
+            if (config.assistedJoins()) {
+                var latest =
+                        transport
+                                .captureHostProfile()
+                                .toCompletableFuture()
+                                .get(10, TimeUnit.SECONDS);
+                latest.requireCurrent();
+                if (assistedNeeded(latest) != assistedMode) {
+                    again = true;
+                }
+            }
+        }
+        return again;
+    }
+
+    private void addHeartbeatExtensions(
+            JsonObject body, ProviderTransport.HostProfileSnapshot profileSnapshot,
+            JsonObject profile, boolean diagnosticsAdvertised) throws Exception {
+        JsonObject extensions = heartbeatExtensions.deepCopy();
+        if (profileSnapshot != null && profileSnapshot.candidateRevision() > 0) {
+            profileSnapshot.requireCurrent();
+            var data = new JsonObject();
+            data.addProperty("diagnostics", diagnosticsAdvertised);
+            if (config.diagnosticAdmission()) {
+                data.addProperty("startupDiagnostics", true);
+            }
+            data.addProperty("candidateRevision", profileSnapshot.candidateRevision());
+            JsonArray probes = profileSnapshot.probeCandidates();
+            if (!probes.equals(profile.getAsJsonArray("candidates"))) {
+                data.add("probeCandidates", probes);
+            }
+            boolean reflexive = profile.getAsJsonArray("candidates").asList().stream()
+                    .anyMatch(item -> "srflx".equals(item.getAsJsonObject().get("type").getAsString()));
+            data.addProperty("method", reflexive ? "warm_stun" : config.connectivityMethod());
+            var extension = new JsonObject();
+            extension.addProperty("version", 1);
+            extension.addProperty("critical", false);
+            extension.add("data", data);
+            extensions.add(CONNECTIVITY_EXTENSION, extension);
+        } else {
+            disableDiagnosticAdmission();
+        }
+        if (!extensions.isEmpty()) {
+            body.add("extensions", extensions);
+        }
+        ProtocolExtensions.validate(body);
+    }
+
+    private boolean applyAdmissionKeyChanges(JsonObject response) throws Exception {
+        boolean confirmKey = false;
+        if (response.has("admissionKey")) {
+            JsonObject key = response.remove("admissionKey").getAsJsonObject();
+            if (!state.has("keyRequestId") || !response.has("admissionKeyRequest") ||
+                    !state.get("keyRequestId").equals(response.getAsJsonObject("admissionKeyRequest").get("id")) ||
+                    !key.get("keyId").equals(response.getAsJsonObject("admissionKeyRequest").get("keyId"))) {
+                throw new IOException("Unbound admission key response");
+            }
+            pendingAdmissionKey = key;
+            JsonElement pendingRequest = state.remove("keyRequestId");
+            try {
+                installKeys();
+            } catch (Exception e) {
+                // A key the transport will not take must not outlive this heartbeat, in memory or on disk
+                pendingAdmissionKey = null;
+                if (pendingRequest != null) {
+                    state.add("keyRequestId", pendingRequest);
+                }
+                throw e;
+            }
+            lastProfile = null;
+            confirmKey = true;
+        } else if (state.has("keyRequestId") && response.has("admissionKeyRequest") &&
+                state.get("keyRequestId").equals(response.getAsJsonObject("admissionKeyRequest").get("id"))) {
+            // The provider confirms delivery but the one-time response was lost.
+            state.addProperty("keyRequestId", UUID.randomUUID().toString());
+            save();
+            confirmKey = true;
+        }
+        if (response.has("admissionKeyRetirements") && !response.getAsJsonArray("admissionKeyRetirements").isEmpty()) {
+            for (JsonElement retirement : response.getAsJsonArray("admissionKeyRetirements")) {
+                for (JsonElement stored : state.getAsJsonArray("ticketKeys")) {
+                    JsonObject retired = retirement.getAsJsonObject();
+                    JsonObject key = stored.getAsJsonObject();
+                    if (retired.get("keyId").equals(key.get("keyId"))) {
+                        key.addProperty("retireAfter", Math.min(
+                                key.has("retireAfter") ? key.get("retireAfter").getAsLong() : Long.MAX_VALUE,
+                                retired.get("retireAfter").getAsLong()));
+                    }
+                }
+            }
+            save();
+            installKeys();
+        }
+        return confirmKey;
     }
 
     private void invalidatePublishedProfile() throws Exception {
@@ -1813,10 +1830,12 @@ public final class ProviderClient implements AutoCloseable {
             long successMillis,
             long successNanos)
             throws Exception {
-        StartupDiagnosticReply reply = startupDiagnosticReply(response, snapshot.candidateRevision());
-        OptionalLong lease = reply.leaseMillis();
-        if (lease.isEmpty()) {
-            startupDiagnosticWindow = null;
+        StartupDiagnosticReply reply = StartupDiagnosticReply.parse(response, snapshot.candidateRevision());
+        if (reply instanceof StartupDiagnosticReply.Status && startupDiagnosticWindow != null) {
+            // Revoke pending work without forgetting the original deadline or an attempted exchange.
+            startupDiagnosticWindow.cancelFeedback();
+        }
+        if (reply == StartupDiagnosticReply.Status.LEGACY) {
             configureDiagnosticAdmission(
                     snapshot, response, requestStartedNanos, successMillis, successNanos, null);
             long remaining = Math.max(0, diagnosticInstalledDeadline - System.nanoTime());
@@ -1826,47 +1845,28 @@ public final class ProviderClient implements AutoCloseable {
             return !advertised;
         }
 
-        if (lease.getAsLong() == 0) {
-            startupDiagnosticWindow = null;
+        if (!(reply instanceof StartupDiagnosticReply.Open open)) {
             closeStartupDiagnosticAdmission();
             return false;
         }
+
+        long generation = state.get("generation").getAsLong();
         String incarnation = snapshot.profile().getAsJsonObject("statelessAdmission")
                 .get("incarnation").getAsString();
-        long deadline = requestStartedNanos + TimeUnit.MILLISECONDS.toNanos(lease.getAsLong());
-        Long feedbackAt = null;
-        boolean feedbackAttempted = false;
-        if (startupDiagnosticWindow != null && startupDiagnosticWindow.incarnation().equals(incarnation)) {
-            if (startupDiagnosticWindow.deadlineNanos() - deadline < 0) {
-                deadline = startupDiagnosticWindow.deadlineNanos();
-            }
-            feedbackAt = startupDiagnosticWindow.feedbackAtNanos();
-            feedbackAttempted = startupDiagnosticWindow.feedbackAttempted();
-        }
-        if (advertised && !feedbackAttempted && reply.feedbackAfterMillis().isPresent()) {
-            long hinted = requestStartedNanos + TimeUnit.MILLISECONDS.toNanos(reply.feedbackAfterMillis().getAsLong());
-            if (feedbackAt == null || hinted - feedbackAt < 0) {
-                feedbackAt = hinted;
-            }
-        }
-        if (feedbackAt != null && deadline - feedbackAt <= 0) {
-            feedbackAt = null;
-        }
-        startupDiagnosticWindow = new StartupDiagnosticWindow(incarnation, deadline, feedbackAt, feedbackAttempted);
-        if (deadline - System.nanoTime() <= 0) {
+        startupDiagnosticWindow = StartupDiagnosticWindow.open(
+                startupDiagnosticWindow, generation, incarnation, requestStartedNanos, open.leaseMillis());
+        if (startupDiagnosticWindow.deadlineNanos() - System.nanoTime() <= 0) {
             closeStartupDiagnosticAdmission();
             return false;
         }
 
         try {
             configureDiagnosticAdmission(
-                    snapshot, response, requestStartedNanos, successMillis, successNanos, deadline);
-            if (diagnosticInstalledDeadline - deadline < 0) {
-                if (feedbackAt != null && diagnosticInstalledDeadline - feedbackAt <= 0) {
-                    feedbackAt = null;
-                }
-                startupDiagnosticWindow = new StartupDiagnosticWindow(
-                        incarnation, diagnosticInstalledDeadline, feedbackAt, feedbackAttempted);
+                    snapshot, response, requestStartedNanos, successMillis, successNanos,
+                    startupDiagnosticWindow.deadlineNanos());
+            startupDiagnosticWindow.limitTo(diagnosticInstalledDeadline);
+            if (advertised && open.feedbackAfterMillis().isPresent()) {
+                startupDiagnosticWindow.scheduleFeedback(requestStartedNanos, open.feedbackAfterMillis().getAsLong());
             }
             diagnostics.recovered(ProviderLog.Operation.DIAGNOSTIC_ADMISSION);
             return !advertised;
@@ -1877,64 +1877,8 @@ public final class ProviderClient implements AutoCloseable {
         }
     }
 
-    record StartupDiagnosticReply(OptionalLong leaseMillis, OptionalLong feedbackAfterMillis) {}
-
-    /** An empty lease is legacy behavior. Malformed metadata grants no diagnostic authority. */
-    static StartupDiagnosticReply startupDiagnosticReply(JsonObject response, long candidateRevision) {
-        OptionalLong noFeedback = OptionalLong.empty();
-        var legacy = new StartupDiagnosticReply(OptionalLong.empty(), noFeedback);
-        JsonObject extensions = response.getAsJsonObject("extensions");
-        if (extensions == null || !extensions.has(CONNECTIVITY_EXTENSION)) {
-            return legacy;
-        }
-        JsonObject extension = extensions.getAsJsonObject(CONNECTIVITY_EXTENSION);
-        if (!"1".equals(extension.get("version").getAsString())) {
-            return legacy;
-        }
-        JsonObject data = extension.getAsJsonObject("data");
-        if (!data.has("startupDiagnostics")) {
-            return legacy;
-        }
-        var closed = new StartupDiagnosticReply(OptionalLong.of(0), noFeedback);
-        try {
-            JsonPrimitive revision = data.getAsJsonPrimitive("candidateRevision");
-            JsonObject startup = data.getAsJsonObject("startupDiagnostics");
-            JsonPrimitive lease = startup.getAsJsonPrimitive("leaseMillis");
-            if (revision == null || !revision.isNumber()
-                    || revision.getAsBigDecimal().longValueExact() != candidateRevision
-                    || lease == null || !lease.isNumber()) {
-                return closed;
-            }
-            long leaseMillis = lease.getAsBigDecimal().longValueExact();
-            if (leaseMillis <= 0 || leaseMillis > DIAGNOSTIC_VALIDITY_MILLIS) {
-                return closed;
-            }
-            return new StartupDiagnosticReply(
-                    OptionalLong.of(leaseMillis), startupDiagnosticFeedback(startup, leaseMillis));
-        } catch (RuntimeException malformed) {
-            return closed;
-        }
-    }
-
-    private static OptionalLong startupDiagnosticFeedback(JsonObject startup, long leaseMillis) {
-        try {
-            JsonPrimitive feedback = startup.getAsJsonPrimitive("feedbackAfterMillis");
-            if (feedback != null && feedback.isNumber()) {
-                long millis = feedback.getAsBigDecimal().longValueExact();
-                if (millis > 0 && millis < leaseMillis) {
-                    return OptionalLong.of(millis);
-                }
-            }
-        } catch (RuntimeException malformed) {
-            // The optional feedback hint does not affect the permitted window.
-        }
-        return OptionalLong.empty();
-    }
-
     private boolean startupDiagnosticFeedbackDue(long now) {
-        var window = startupDiagnosticWindow;
-        return window != null && window.feedbackAtNanos() != null
-                && window.feedbackAtNanos() - now <= 0 && window.deadlineNanos() - now > 0
+        return startupDiagnosticWindow != null && startupDiagnosticWindow.feedbackDue(now)
                 && diagnosticInstalledSnapshot != null && diagnosticInstalledDeadline - now > 0
                 && System.currentTimeMillis() < diagnosticInstalledExpiresAt
                 && nextStatusUpdate - now <= 0;
@@ -1964,7 +1908,7 @@ public final class ProviderClient implements AutoCloseable {
             }
             snapshot.requireCurrent();
             JsonObject profile = snapshot.profile();
-            long expiresAt = successMillis + DIAGNOSTIC_VALIDITY_MILLIS;
+            long expiresAt = successMillis + StartupDiagnosticReply.MAX_LEASE_MILLIS;
             if (response.has("checkIn")) {
                 // The lease counts from when the heartbeat was sent.
                 long sent = successMillis - TimeUnit.NANOSECONDS.toMillis(successNanos - requestStartedNanos);
@@ -2472,19 +2416,26 @@ public final class ProviderClient implements AutoCloseable {
         return signed(op, method, body, UUID.randomUUID().toString());
     }
 
+    private enum RetryPolicy {
+        STANDARD(15, 3),
+        SINGLE_ATTEMPT(3, 1);
+
+        final int timeoutSeconds;
+        final int attempts;
+
+        RetryPolicy(int timeoutSeconds, int attempts) {
+            this.timeoutSeconds = timeoutSeconds;
+            this.attempts = attempts;
+        }
+    }
+
     private JsonObject signed(String op, String method, JsonObject body, String intent) throws Exception {
-        return signed(op, method, body, intent, () -> {});
+        RetryPolicy retry = op.equals("outcomes") ? RetryPolicy.SINGLE_ATTEMPT : RetryPolicy.STANDARD;
+        return signed(op, method, body, intent, () -> {}, retry);
     }
 
     private JsonObject signed(
-            String op, String method, JsonObject body, String intent, Runnable requireCurrent)
-            throws Exception {
-        return signed(op, method, body, intent, requireCurrent, op.equals("outcomes"));
-    }
-
-    private JsonObject signed(
-            String op, String method, JsonObject body, String intent, Runnable requireCurrent,
-            boolean singleAttempt)
+            String op, String method, JsonObject body, String intent, Runnable requireCurrent, RetryPolicy retry)
             throws Exception {
         requireResolvedOperation();
         long sequence = state.has("sequence") ? state.get("sequence").getAsLong() + 1 : 1;
@@ -2498,8 +2449,8 @@ public final class ProviderClient implements AutoCloseable {
                 true,
                 intent,
                 null,
-                singleAttempt ? 3 : 15,
-                singleAttempt ? 1 : 3,
+                retry.timeoutSeconds,
+                retry.attempts,
                 requireCurrent);
     }
 
@@ -2518,7 +2469,8 @@ public final class ProviderClient implements AutoCloseable {
 
     private JsonObject exchange(URI uri, String method, String body, boolean signed, String intent,
                                 String bearerToken) throws Exception {
-        return exchange(uri, method, body, signed, intent, bearerToken, 15, 3);
+        return exchange(uri, method, body, signed, intent, bearerToken,
+                RetryPolicy.STANDARD.timeoutSeconds, RetryPolicy.STANDARD.attempts);
     }
 
     private JsonObject exchange(URI uri, String method, String body, boolean signed, String intent, String bearerToken,

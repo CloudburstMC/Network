@@ -707,15 +707,17 @@ class ProviderDiagnosticsTest {
                 response.add("extensions", extensions);
                 ProtocolExtensions.validate(response);
                 JsonElement expected = reply.get("expectedLeaseMillis");
-                OptionalLong lease = expected.isJsonNull()
-                        ? OptionalLong.empty() : OptionalLong.of(expected.getAsLong());
-                JsonElement expectedFeedback = reply.get("expectedFeedbackAfterMillis");
-                OptionalLong feedback = expectedFeedback == null
-                        ? OptionalLong.empty() : OptionalLong.of(expectedFeedback.getAsLong());
+                var parsed = StartupDiagnosticReply.parse(response, candidateRevision);
                 String name = reply.get("name").getAsString();
-                var parsed = ProviderClient.startupDiagnosticReply(response, candidateRevision);
-                assertEquals(lease, parsed.leaseMillis(), name);
-                assertEquals(feedback, parsed.feedbackAfterMillis(), name);
+                if (expected.isJsonNull()) {
+                    assertEquals(StartupDiagnosticReply.Status.LEGACY, parsed, name);
+                } else if (expected.getAsLong() == 0) {
+                    assertEquals(StartupDiagnosticReply.Status.CLOSED, parsed, name);
+                } else {
+                    JsonElement hint = reply.get("expectedFeedbackAfterMillis");
+                    OptionalLong feedback = hint == null ? OptionalLong.empty() : OptionalLong.of(hint.getAsLong());
+                    assertEquals(new StartupDiagnosticReply.Open(expected.getAsLong(), feedback), parsed, name);
+                }
             }
         }
     }
@@ -861,6 +863,60 @@ class ProviderDiagnosticsTest {
                 await(() -> f.provider.heartbeats > accepted);
                 assertEquals(accepted + 1, f.provider.heartbeats);
                 assertEquals(1, f.provider.lastHeartbeat.getAsJsonObject("connectedPlayers").get("count").getAsInt());
+            } finally {
+                client.stop().toCompletableFuture().get(10, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    @Test
+    @Timeout(35)
+    void failedProfileRepublishAfterFeedbackRetriesBeforeTheNextIdleCheckIn() throws Exception {
+        try (var f = new Fixture()) {
+            f.provider.checkInMillis = 120000;
+            f.provider.extensionMetadata = startupDiagnosticResponse(30000, 1800L);
+            var transport = new Transport();
+            var client = f.client(directory, transport, true, "defined");
+            try {
+                client.start().get(10, TimeUnit.SECONDS);
+                int initialRevision = f.provider.profileRevision;
+                f.provider.forgetProfile = true;
+                var republished = new CompletableFuture<Void>();
+                f.provider.heartbeatResponseHook = () -> {
+                    if (f.provider.lastHeartbeat.has("hostProfile")) {
+                        republished.complete(null);
+                    } else {
+                        // Exhaust the three attempts to restore the missing profile.
+                        f.provider.failHeartbeats = 3;
+                    }
+                };
+                republished.get(22, TimeUnit.SECONDS);
+                assertEquals(initialRevision + 1, f.provider.profileRevision);
+            } finally {
+                f.provider.heartbeatResponseHook = () -> {};
+                client.stop().toCompletableFuture().get(10, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    void malformedWindowRevokesAdmissionWithoutExtendingTheOriginalDeadline() throws Exception {
+        try (var f = new Fixture()) {
+            f.provider.checkInMillis = 120000;
+            f.provider.extensionMetadata = startupDiagnosticResponse(30000);
+            var transport = new Transport();
+            var client = f.client(directory, transport, true, "defined");
+            try {
+                client.start().get(10, TimeUnit.SECONDS);
+                long deadline = transport.deadline;
+                int disabled = transport.disabled;
+                f.provider.extensionMetadata = startupDiagnosticResponse(-1);
+                client.readiness().get(10, TimeUnit.SECONDS);
+                assertTrue(transport.disabled > disabled);
+                f.provider.extensionMetadata = startupDiagnosticResponse(90000);
+                client.readiness().get(10, TimeUnit.SECONDS);
+                assertTrue(transport.deadline - deadline <= 0);
             } finally {
                 client.stop().toCompletableFuture().get(10, TimeUnit.SECONDS);
             }
