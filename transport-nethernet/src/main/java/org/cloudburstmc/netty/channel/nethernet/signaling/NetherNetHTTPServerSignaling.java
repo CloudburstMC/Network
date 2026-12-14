@@ -57,6 +57,7 @@ import io.netty.handler.ssl.OptionalSslHandler;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.handler.ssl.SslHandler;
+import io.netty.handler.stream.ChunkedWriteHandler;
 import io.netty.handler.timeout.IdleState;
 import io.netty.handler.timeout.IdleStateEvent;
 import io.netty.handler.timeout.IdleStateHandler;
@@ -110,9 +111,11 @@ import java.security.SecureRandom;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -165,6 +168,8 @@ public class NetherNetHTTPServerSignaling implements NetherNetServerSignaling {
     private volatile MotdProvider motdProvider;
     /** Null when no headers are configured. */
     private final @Nullable ResponseHeaders responseHeaders;
+    /** Sorted longest prefix first. */
+    private final List<Map.Entry<String, HttpRoute>> routes;
 
     private final Random random = new SecureRandom();
     private final Map<String, PendingJoin> pendingAnswers = new ConcurrentHashMap<>();
@@ -216,6 +221,26 @@ public class NetherNetHTTPServerSignaling implements NetherNetServerSignaling {
         this.playerFilter = builder.playerFilter;
         this.motdProvider = builder.motdProvider;
         this.responseHeaders = builder.responseHeaders.isEmpty() ? null : new ResponseHeaders(builder.responseHeaders);
+        List<Map.Entry<String, HttpRoute>> routes = new ArrayList<>(builder.routes.entrySet());
+        routes.sort((a, b) -> Integer.compare(b.getKey().length(), a.getKey().length()));
+        this.routes = List.copyOf(routes);
+    }
+
+    private @Nullable HttpRoute route(String path) {
+        for (Map.Entry<String, HttpRoute> route : this.routes) {
+            if (routeMatches(route.getKey(), path)) {
+                return route.getValue();
+            }
+        }
+        return null;
+    }
+
+    /** A prefix ending in a slash matches anything under it, otherwise the path and its subpaths. */
+    private static boolean routeMatches(String prefix, String path) {
+        if (!path.startsWith(prefix)) {
+            return false;
+        }
+        return path.length() == prefix.length() || prefix.endsWith("/") || path.charAt(prefix.length()) == '/';
     }
 
     @Override
@@ -865,6 +890,7 @@ public class NetherNetHTTPServerSignaling implements NetherNetServerSignaling {
             if (responseHeaders != null) {
                 p.addLast(responseHeaders);
             }
+            p.addLast(new ChunkedWriteHandler());
             p.addLast(new UnreadAnswersGuard());
             p.addLast(new HttpObjectAggregator(8 * 1024));
             p.addLast(new HttpLoggingHandler(log, (ctx, req) -> {
@@ -872,7 +898,7 @@ public class NetherNetHTTPServerSignaling implements NetherNetServerSignaling {
                 return client.via() == null ? client.address() : client.address() + " via " + client.via();
             }));
             // A kept connection that goes quiet is one nobody will come back to
-            p.addLast(new IdleStateHandler(IDLE_SECONDS, 0, 0));
+            p.addLast(new IdleStateHandler(true, 0, 0, IDLE_SECONDS, TimeUnit.SECONDS));
             p.addLast(new SignalingHandler());
         }
     }
@@ -957,7 +983,18 @@ public class NetherNetHTTPServerSignaling implements NetherNetServerSignaling {
             }
 
             if (!path.startsWith("/v1/join/")) {
-                respondEmptyWithStatus(ctx, HttpResponseStatus.NOT_FOUND, keepAlive);
+                HttpRoute route = route(path);
+                if (route == null) {
+                    respondEmptyWithStatus(ctx, HttpResponseStatus.NOT_FOUND, keepAlive);
+                    return;
+                }
+                HttpExchange exchange = new HttpExchange(ctx, req, path, parameters(uri), remoteAddress, keepAlive);
+                try {
+                    route.handle(exchange);
+                } catch (Exception e) {
+                    log.error("HTTP route for {} failed", path, e);
+                    exchange.respondIfUnanswered(HttpResponseStatus.INTERNAL_SERVER_ERROR);
+                }
                 return;
             }
 
@@ -1040,7 +1077,7 @@ public class NetherNetHTTPServerSignaling implements NetherNetServerSignaling {
 
         @Override
         public void userEventTriggered(ChannelHandlerContext ctx, Object event) {
-            if (event instanceof IdleStateEvent idle && idle.state() == IdleState.READER_IDLE) {
+            if (event instanceof IdleStateEvent idle && idle.state() == IdleState.ALL_IDLE) {
                 ctx.close(); // Routine, so it closes without the noise of an exception
                 return;
             }
@@ -1087,6 +1124,7 @@ public class NetherNetHTTPServerSignaling implements NetherNetServerSignaling {
         private PlayerFilter playerFilter = (host, player) -> null;
         private MotdProvider motdProvider = (host, remoteAddress, client) -> PongData.DEFAULT;
         private HttpHeaders responseHeaders = new DefaultHttpHeaders();
+        private final Map<String, HttpRoute> routes = new LinkedHashMap<>();
 
         /**
          * Sets the identity used to sign SDP answers. Required.
@@ -1494,6 +1532,28 @@ public class NetherNetHTTPServerSignaling implements NetherNetServerSignaling {
                 });
             }
             this.responseHeaders = validated;
+            return this;
+        }
+
+        /**
+         * Serves a path prefix with a custom route. The longest matching prefix wins.
+         *
+         * @param pathPrefix The path to serve, starting with a slash
+         * @param route      The route to serve it with
+         * @return This builder
+         * @throws IllegalArgumentException If the prefix is invalid, under {@code /v1/join}, or taken
+         */
+        public Builder addRoute(String pathPrefix, HttpRoute route) {
+            Objects.requireNonNull(route, "route");
+            if (pathPrefix == null || !pathPrefix.startsWith("/")) {
+                throw new IllegalArgumentException("A route's prefix must start with a slash");
+            }
+            if (routeMatches("/v1/join", pathPrefix)) {
+                throw new IllegalArgumentException("Signaling serves " + pathPrefix + " itself");
+            }
+            if (this.routes.putIfAbsent(pathPrefix, route) != null) {
+                throw new IllegalArgumentException("A route for " + pathPrefix + " was already added");
+            }
             return this;
         }
 
