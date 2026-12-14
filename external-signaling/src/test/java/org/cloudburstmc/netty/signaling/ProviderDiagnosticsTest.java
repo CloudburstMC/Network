@@ -3,14 +3,13 @@ package org.cloudburstmc.netty.signaling;
 import com.google.gson.*;
 import io.netty.handler.ssl.util.SelfSignedCertificate;
 import org.cloudburstmc.netty.signaling.admission.AdmissionKey;
+import org.cloudburstmc.netty.signaling.diagnostic.DiagnosticAdmissionCodec;
 import org.cloudburstmc.netty.signaling.diagnostic.DiagnosticHostPolicy;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
 
 import javax.net.ssl.*;
-import java.io.InputStreamReader;
 import java.net.URI;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.security.KeyStore;
 import java.util.*;
@@ -686,40 +685,31 @@ class ProviderDiagnosticsTest {
     }
 
     @Test
-    void startupDiagnosticWindowFixtures() throws Exception {
-        try (var reader = new InputStreamReader(
-                Objects.requireNonNull(getClass().getResourceAsStream(
-                        "/nxs/startup-diagnostic-window.fixtures.json")),
-                StandardCharsets.UTF_8)) {
-            JsonObject fixture = JsonParser.parseReader(reader).getAsJsonObject();
-            long candidateRevision = fixture.get("candidateRevision").getAsLong();
-            JsonObject request = fixture.getAsJsonObject("request");
-            assertTrue(request.getAsJsonObject("data").get("startupDiagnostics").getAsBoolean());
-            for (JsonElement item : fixture.getAsJsonArray("replies")) {
-                JsonObject reply = item.getAsJsonObject();
-                JsonObject extension = new JsonObject();
-                extension.add("version", request.get("version"));
-                extension.add("critical", request.get("critical"));
-                extension.add("data", reply.get("data"));
-                JsonObject response = new JsonObject();
-                JsonObject extensions = new JsonObject();
-                extensions.add(NAMESPACE, extension);
-                response.add("extensions", extensions);
-                ProtocolExtensions.validate(response);
-                JsonElement expected = reply.get("expectedLeaseMillis");
-                var parsed = StartupDiagnosticReply.parse(response, candidateRevision);
-                String name = reply.get("name").getAsString();
-                if (expected.isJsonNull()) {
-                    assertEquals(StartupDiagnosticReply.Status.LEGACY, parsed, name);
-                } else if (expected.getAsLong() == 0) {
-                    assertEquals(StartupDiagnosticReply.Status.CLOSED, parsed, name);
-                } else {
-                    JsonElement hint = reply.get("expectedFeedbackAfterMillis");
-                    OptionalLong feedback = hint == null ? OptionalLong.empty() : OptionalLong.of(hint.getAsLong());
-                    assertEquals(new StartupDiagnosticReply.Open(expected.getAsLong(), feedback), parsed, name);
-                }
-            }
+    void diagnosticDeadlineBelongsToOneGenerationAndListener() {
+        String origin = "https://provider.example";
+        String listener = "ab".repeat(16);
+        var first = new DiagnosticAdmissionCodec.Context(origin, "host", listener, 1);
+        var recovered = new DiagnosticAdmissionCodec.Context(origin, "host", listener, 2);
+        var replacement = new DiagnosticAdmissionCodec.Context(origin, "host", "cd".repeat(16), 1);
+        var window = new ProviderClient.StartupDiagnosticWindow(first, 100);
+        assertEquals(100, window.bound(first, 200));
+        assertEquals(80, window.bound(first, 80));
+        assertEquals(200, window.bound(recovered, 200));
+        assertEquals(200, window.bound(replacement, 200));
+    }
+
+    @Test
+    void malformedOrMismatchedStartupLeaseClosesAdmission() {
+        var data = startupDiagnosticResponse(300000).getAsJsonObject(NAMESPACE).getAsJsonObject("data");
+        assertEquals(300000, ProviderClient.startupLeaseMillis(data, 1));
+        assertEquals(0, ProviderClient.startupLeaseMillis(data, 2));
+        var window = data.getAsJsonObject("startupDiagnostics");
+        for (String invalid : List.of("0", "-1", "300001", "1.5", "\"100\"", "null", "{}")) {
+            window.add("leaseMillis", JsonParser.parseString(invalid));
+            assertEquals(0, ProviderClient.startupLeaseMillis(data, 1), invalid);
         }
+        data.add("startupDiagnostics", JsonNull.INSTANCE);
+        assertEquals(0, ProviderClient.startupLeaseMillis(data, 1));
     }
 
     @Test
@@ -745,6 +735,10 @@ class ProviderDiagnosticsTest {
                 assertTrue(startupBodies.get(0).get("startupDiagnostics").getAsBoolean());
                 assertFalse(startupBodies.get(0).get("diagnostics").getAsBoolean());
                 assertTrue(startupBodies.get(1).get("diagnostics").getAsBoolean());
+                f.provider.extensionMetadata = startupDiagnosticResponse(-1);
+                int revocations = transport.disabled;
+                client.readiness().get(10, TimeUnit.SECONDS);
+                assertTrue(transport.disabled > revocations);
                 f.provider.extensionMetadata = startupDiagnosticResponse(240000);
                 client.readiness().get(10, TimeUnit.SECONDS);
                 assertTrue(transport.deadline - initialDeadline <= 0);
@@ -816,133 +810,13 @@ class ProviderDiagnosticsTest {
         }
     }
 
-    @Test
-    @Timeout(30)
-    void scheduledStartupFeedbackSendsOneFollowUpUntilTheWindowExpires() throws Exception {
-        try (var f = new Fixture()) {
-            f.provider.checkInMillis = 120000;
-            f.provider.extensionMetadata = startupDiagnosticResponse(7500, 2500L);
-            var transport = new Transport();
-            var client = f.client(directory, transport, true, "defined");
-            try {
-                client.start().get(20, TimeUnit.SECONDS);
-                int accepted = f.provider.heartbeats;
-                f.provider.extensionMetadata = startupDiagnosticResponse(7500, 1200L);
-                await(() -> f.provider.heartbeats > accepted);
-                assertEquals(accepted + 1, f.provider.heartbeats);
-                assertTrue(connectivityData(f.provider.lastHeartbeat).get("diagnostics").getAsBoolean());
-                int disabled = transport.disabled;
-                await(() -> transport.disabled > disabled);
-                assertEquals(accepted + 1, f.provider.heartbeats,
-                        "Repeated feedback hints must not re-arm a completed exchange");
-            } finally {
-                client.stop().toCompletableFuture().get(10, TimeUnit.SECONDS);
-            }
-        }
-    }
-
-    @Test
-    @Timeout(30)
-    void failedFeedbackDoesNotBackOffAFirstPlayerHeartbeat() throws Exception {
-        try (var f = new Fixture()) {
-            f.provider.checkInMillis = 120000;
-            f.provider.extensionMetadata = startupDiagnosticResponse(10000, 2500L);
-            var transport = new Transport();
-            var players = new AtomicInteger();
-            var client = f.client(directory, transport, true, "defined", players::get);
-            try {
-                client.start().get(20, TimeUnit.SECONDS);
-                int accepted = f.provider.heartbeats;
-                var refusal = new IndependentProviderStub.Refusal(
-                        503, "{\"code\":\"fixture_feedback_refused\"}", null);
-                f.provider.heartbeatRefusal = refusal;
-                await(() -> refusal.answered.get() == 1);
-                assertEquals(accepted, f.provider.heartbeats);
-                f.provider.heartbeatRefusal = null;
-                players.set(1);
-                await(() -> f.provider.heartbeats > accepted);
-                assertEquals(accepted + 1, f.provider.heartbeats);
-                assertEquals(1, f.provider.lastHeartbeat.getAsJsonObject("connectedPlayers").get("count").getAsInt());
-            } finally {
-                client.stop().toCompletableFuture().get(10, TimeUnit.SECONDS);
-            }
-        }
-    }
-
-    @Test
-    @Timeout(35)
-    void failedProfileRepublishAfterFeedbackRetriesBeforeTheNextIdleCheckIn() throws Exception {
-        try (var f = new Fixture()) {
-            f.provider.checkInMillis = 120000;
-            f.provider.extensionMetadata = startupDiagnosticResponse(30000, 1800L);
-            var transport = new Transport();
-            var client = f.client(directory, transport, true, "defined");
-            try {
-                client.start().get(10, TimeUnit.SECONDS);
-                int initialRevision = f.provider.profileRevision;
-                f.provider.forgetProfile = true;
-                var republished = new CompletableFuture<Void>();
-                f.provider.heartbeatResponseHook = () -> {
-                    if (f.provider.lastHeartbeat.has("hostProfile")) {
-                        republished.complete(null);
-                    } else {
-                        // Exhaust the three attempts to restore the missing profile.
-                        f.provider.failHeartbeats = 3;
-                    }
-                };
-                republished.get(22, TimeUnit.SECONDS);
-                assertEquals(initialRevision + 1, f.provider.profileRevision);
-            } finally {
-                f.provider.heartbeatResponseHook = () -> {};
-                client.stop().toCompletableFuture().get(10, TimeUnit.SECONDS);
-            }
-        }
-    }
-
-    @Test
-    @Timeout(30)
-    void malformedWindowRevokesAdmissionWithoutExtendingTheOriginalDeadline() throws Exception {
-        try (var f = new Fixture()) {
-            f.provider.checkInMillis = 120000;
-            f.provider.extensionMetadata = startupDiagnosticResponse(30000);
-            var transport = new Transport();
-            var client = f.client(directory, transport, true, "defined");
-            try {
-                client.start().get(10, TimeUnit.SECONDS);
-                long deadline = transport.deadline;
-                int disabled = transport.disabled;
-                f.provider.extensionMetadata = startupDiagnosticResponse(-1);
-                client.readiness().get(10, TimeUnit.SECONDS);
-                assertTrue(transport.disabled > disabled);
-                f.provider.extensionMetadata = startupDiagnosticResponse(90000);
-                client.readiness().get(10, TimeUnit.SECONDS);
-                assertTrue(transport.deadline - deadline <= 0);
-            } finally {
-                client.stop().toCompletableFuture().get(10, TimeUnit.SECONDS);
-            }
-        }
-    }
-
     private static JsonObject startupDiagnosticResponse(long leaseMillis) {
-        return startupDiagnosticResponse(leaseMillis, null);
-    }
-
-    private static JsonObject startupDiagnosticResponse(long leaseMillis, Long feedbackAfterMillis) {
-        JsonObject window = new JsonObject();
-        window.addProperty("leaseMillis", leaseMillis);
-        if (feedbackAfterMillis != null) {
-            window.addProperty("feedbackAfterMillis", feedbackAfterMillis);
-        }
-        JsonObject data = new JsonObject();
-        data.addProperty("candidateRevision", 1);
-        data.add("startupDiagnostics", window);
-        JsonObject extension = new JsonObject();
-        extension.addProperty("version", 1);
-        extension.addProperty("critical", false);
-        extension.add("data", data);
-        JsonObject extensions = new JsonObject();
-        extensions.add(NAMESPACE, extension);
-        return extensions;
+        // A provider may still include the old hint. It must not trigger another heartbeat.
+        return JsonParser.parseString("""
+                {"dev.opencollab.nxs.connectivity":{"version":1,"critical":false,"data":{
+                  "candidateRevision":1,"startupDiagnostics":{"leaseMillis":%d,"feedbackAfterMillis":1200}
+                }}}
+                """.formatted(leaseMillis)).getAsJsonObject();
     }
 
     private static JsonObject connectivityData(JsonObject heartbeat) {
