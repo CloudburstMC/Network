@@ -136,6 +136,8 @@ import java.util.function.Function;
  */
 public class NetherNetHTTPServerSignaling implements NetherNetServerSignaling {
     private static final AsciiString FORWARDED_FOR = AsciiString.cached("X-Forwarded-For");
+    private static final AsciiString FORWARDED_PROTO = AsciiString.cached("X-Forwarded-Proto");
+    private static final AsciiString FORWARDED_HOST = AsciiString.cached("X-Forwarded-Host");
     /** Headers signaling sets or that frame the response, see {@link Builder#setResponseHeaders}. */
     private static final Set<String> RESERVED_HEADERS = Set.of("content-length", "content-type", "content-encoding",
             "transfer-encoding", "connection", "keep-alive", "upgrade");
@@ -546,13 +548,14 @@ public class NetherNetHTTPServerSignaling implements NetherNetServerSignaling {
                                                  @Nullable String host, @Nullable ClientInfo client) {
         SourcedAddress sourced = clientAddress == null ? null
                 : new SourcedAddress(clientAddress, AddressSource.HOST, null);
-        return acceptOffer(networkId, sdpOffer, sourced, host, client, null);
+        return acceptOffer(networkId, sdpOffer, sourced, host, null, client, null);
     }
 
-    /** As the public one, with the endpoint the player typed in when its answer should carry it. */
+    /** As the public one, with where the player reached signaling and the endpoint it typed in. */
     private CompletableFuture<String> acceptOffer(String networkId, String sdpOffer,
                                                   @Nullable SourcedAddress sourced, @Nullable String host,
-                                                  @Nullable ClientInfo client, @Nullable InetSocketAddress typed) {
+                                                  @Nullable String origin, @Nullable ClientInfo client,
+                                                  @Nullable InetSocketAddress typed) {
         InetSocketAddress clientAddress = sourced == null ? null : sourced.address();
         // Validation needs the thread that bind starts. Whether a channel is listening is checked
         // once the offer has earned it, so a bad offer is refused for what it is
@@ -591,7 +594,7 @@ public class NetherNetHTTPServerSignaling implements NetherNetServerSignaling {
                 log.debug("Refused the offer from {}: {} ({})", clientAddress, reason, failure.toString());
                 throw new CompletionException(new OfferRejected(JoinRefusal.INVALID_IDENTITY, reason, failure));
             }
-            return admit(networkId, sdpOffer, sourced, host, client, claims, typed);
+            return admit(networkId, sdpOffer, sourced, host, origin, client, claims, typed);
         }, loop).thenCompose(Function.identity());
     }
 
@@ -647,11 +650,11 @@ public class NetherNetHTTPServerSignaling implements NetherNetServerSignaling {
      */
     private CompletableFuture<String> admit(String networkId, String sdpOffer,
                                             @Nullable SourcedAddress sourced, @Nullable String host,
-                                            @Nullable ClientInfo client, JwtClaims claims,
+                                            @Nullable String origin, @Nullable ClientInfo client, JwtClaims claims,
                                             @Nullable InetSocketAddress typed) {
         InetSocketAddress clientAddress = sourced == null ? null : sourced.address();
         PlayerInfo player = new PlayerInfo(claims.getClaimValueAsString("xid"),
-                claims.getClaimValueAsString("xname"), networkId, clientAddress, host, client, claims);
+                claims.getClaimValueAsString("xname"), networkId, clientAddress, origin, client, claims);
         log.debug("Identity is valid: " + player.displayName() + " (" + player.xuid() + ")");
 
         // Let the user reject the player before we start a connection for them
@@ -827,6 +830,35 @@ public class NetherNetHTTPServerSignaling implements NetherNetServerSignaling {
         }
         return new SourcedAddress(new InetSocketAddress(client, remote.getPort()),
                 AddressSource.SIGNALING_FORWARDED_FOR, remote);
+    }
+
+    /**
+     * Where the peer reached signaling, from a trusted proxy's {@code X-Forwarded-Proto} and
+     * {@code X-Forwarded-Host} when it sends them, else the connection and its Host header.
+     */
+    static @Nullable String origin(boolean secure, boolean trustedProxy, HttpHeaders headers) {
+        String scheme = secure ? "https" : "http";
+        String host = headers.get(HttpHeaderNames.HOST);
+        if (trustedProxy) {
+            String proto = firstForwarded(headers.get(FORWARDED_PROTO));
+            if ("https".equalsIgnoreCase(proto) || "http".equalsIgnoreCase(proto)) {
+                scheme = proto.toLowerCase(Locale.ROOT);
+            }
+            String forwardedHost = firstForwarded(headers.get(FORWARDED_HOST));
+            if (forwardedHost != null) {
+                host = forwardedHost;
+            }
+        }
+        return host == null || host.isBlank() ? null : scheme + "://" + host.trim();
+    }
+
+    /** The first hop's value: a spoofed one only misleads the client about its own server. */
+    private static @Nullable String firstForwarded(@Nullable String value) {
+        if (value == null) {
+            return null;
+        }
+        String first = value.split(",", 2)[0].trim();
+        return first.isEmpty() ? null : first;
     }
 
     /**
@@ -1016,7 +1048,9 @@ public class NetherNetHTTPServerSignaling implements NetherNetServerSignaling {
 
             ClientInfo client = ClientInfo.fromQuery(parameters(uri));
             InetSocketAddress typed = typedEndpoint(ctx, host);
-            acceptOffer(networkId, sdpOffer, sourced, host, client, typed).whenComplete((sdpAnswer, failure) -> {
+            boolean trusted = forwardedForProxies.contains((InetSocketAddress) ctx.channel().remoteAddress());
+            String origin = origin(ctx.pipeline().get(SslHandler.class) != null, trusted, req.headers());
+            acceptOffer(networkId, sdpOffer, sourced, host, origin, client, typed).whenComplete((sdpAnswer, failure) -> {
                 if (!ctx.channel().isActive()) {
                     return; // The peer left while the join was in flight
                 }
