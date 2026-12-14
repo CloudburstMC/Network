@@ -67,8 +67,10 @@ A host with diagnostic admission enabled may also send `startupDiagnostics:true`
 A provider that only probes at startup echoes `candidateRevision` and returns
 `startupDiagnostics:{"leaseMillis":300000}` with the remaining time in milliseconds.
 The host counts from when it sent the heartbeat. The deadline can only shorten
-for the same registration generation and listener incarnation. Zero, an invalid
-duration or a mismatched revision closes permission. Omission keeps legacy renewal.
+while the same registration generation and listener stay online. After the
+check-in lease lapses, a provider may grant a new check on reconnection.
+Zero, an invalid duration or a mismatched revision closes permission. Omission
+keeps legacy renewal.
 
 The host confirms installation immediately with `diagnostics:true`, then lets
 permission expire locally. It collects results on ordinary heartbeats. Providers

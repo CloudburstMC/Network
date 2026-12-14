@@ -761,6 +761,31 @@ class ProviderDiagnosticsTest {
 
     @Test
     @Timeout(30)
+    void providerCanRequestAnotherCheckAfterTheHostGoesOffline() throws Exception {
+        try (var f = new Fixture()) {
+            f.provider.checkInMillis = 1000;
+            f.provider.checkInGraceMillis = 500;
+            f.provider.extensionMetadata = startupDiagnosticResponse(1000);
+            var transport = new Transport();
+            var client = f.client(directory, transport, true, "defined");
+            try {
+                client.start().get(20, TimeUnit.SECONDS);
+                long firstDeadline = transport.deadline;
+                f.provider.failHeartbeats = 10;
+                Thread.sleep(2000);
+                f.provider.extensionMetadata = startupDiagnosticResponse(60000);
+                f.provider.failHeartbeats = 0;
+                client.readiness().get(10, TimeUnit.SECONDS);
+                assertTrue(transport.deadline > firstDeadline);
+                assertTrue(connectivityData(f.provider.lastHeartbeat).get("diagnostics").getAsBoolean());
+            } finally {
+                client.stop().toCompletableFuture().get(10, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    @Test
+    @Timeout(30)
     void closedWindowLeavesLivenessInForceAndAnOmittedWindowRestoresLegacyBehavior()
             throws Exception {
         try (var f = new Fixture()) {

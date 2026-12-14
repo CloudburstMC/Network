@@ -544,6 +544,7 @@ public final class ProviderClient implements AutoCloseable {
     private boolean started;
     private boolean closed;
     private boolean scheduledCheckIns;
+    private long checkInLeaseDeadline;
     /** The registration is no longer this process's, so it stops without draining or deregistering. */
     private boolean fenced;
     private Boolean lastReportedGameOutcomes;
@@ -1526,6 +1527,11 @@ public final class ProviderClient implements AutoCloseable {
             }
             if (response.has("checkIn")) {
                 CheckInSchedule schedule = CheckInSchedule.parse(response);
+                // A host can come back online without replacing its listener or registration.
+                if (scheduledCheckIns && requestStarted - checkInLeaseDeadline >= 0) {
+                    startupWindow = null;
+                }
+                checkInLeaseDeadline = requestStarted + TimeUnit.MILLISECONDS.toNanos(schedule.leaseMillis());
                 scheduledCheckIns = true;
                 minUpdateIntervalMs = schedule.minUpdateIntervalMillis();
                 nextHeartbeat = requestStarted + TimeUnit.MILLISECONDS.toNanos(schedule.afterMillis());

@@ -40,6 +40,7 @@ public final class IndependentProviderStub implements AutoCloseable {
     volatile int outcomeAttempts;
     volatile boolean loseCompletionResponse;
     volatile long checkInMillis;
+    volatile long checkInGraceMillis = 30000;
     volatile int controlPolls;
     final List<JsonObject> events = new CopyOnWriteArrayList<>();
     long generation, sequence;
@@ -354,7 +355,7 @@ public final class IndependentProviderStub implements AutoCloseable {
                 if (checkInMillis > 0) {
                     JsonObject schedule = new JsonObject();
                     schedule.addProperty("afterMillis", checkInMillis);
-                    schedule.addProperty("leaseMillis", checkInMillis + 30000);
+                    schedule.addProperty("leaseMillis", checkInMillis + checkInGraceMillis);
                     schedule.addProperty("minUpdateIntervalMillis", 1000);
                     ok.add("checkIn", schedule);
                 }
