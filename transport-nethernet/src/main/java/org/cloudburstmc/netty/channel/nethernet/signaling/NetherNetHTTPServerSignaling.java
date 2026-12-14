@@ -651,7 +651,7 @@ public class NetherNetHTTPServerSignaling implements NetherNetServerSignaling {
                                             @Nullable InetSocketAddress typed) {
         InetSocketAddress clientAddress = sourced == null ? null : sourced.address();
         PlayerInfo player = new PlayerInfo(claims.getClaimValueAsString("xid"),
-                claims.getClaimValueAsString("xname"), networkId, clientAddress, client, claims);
+                claims.getClaimValueAsString("xname"), networkId, clientAddress, host, client, claims);
         log.debug("Identity is valid: " + player.displayName() + " (" + player.xuid() + ")");
 
         // Let the user reject the player before we start a connection for them
