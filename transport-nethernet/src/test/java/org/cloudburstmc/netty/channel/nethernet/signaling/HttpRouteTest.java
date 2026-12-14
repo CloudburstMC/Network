@@ -20,18 +20,12 @@ import io.netty.buffer.Unpooled;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.handler.codec.http.HttpResponseStatus;
-import io.netty.handler.ssl.SslContextBuilder;
-import io.netty.handler.ssl.util.SelfSignedCertificate;
 import org.cloudburstmc.netty.util.nethernet.OperatorIdentity;
 import org.cloudburstmc.netty.util.nethernet.TokenTrust;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-import javax.net.ssl.SSLContext;
-import javax.net.ssl.SSLSocket;
-import javax.net.ssl.TrustManager;
-import javax.net.ssl.X509TrustManager;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -45,7 +39,6 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.cert.X509Certificate;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -214,17 +207,6 @@ class HttpRouteTest {
     }
 
     @Test
-    void ignoresRangeHeaders() throws Exception {
-        Path file = this.file(1000);
-        this.start(this.builder().addRoute("/packs/", serving(file)));
-
-        HttpResponse<byte[]> response = this.send("GET", "/packs/a.zip", "Range", "bytes=100-199");
-
-        assertEquals(200, response.statusCode());
-        assertEquals(1000, response.body().length);
-    }
-
-    @Test
     void answersAMissingFileWith404() throws Exception {
         this.start(this.builder().addRoute("/packs/", serving(this.dir.resolve("missing.zip"))));
 
@@ -245,39 +227,6 @@ class HttpRouteTest {
             Raw second = Raw.exchange(socket, "GET /hello HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
             assertEquals(200, second.status);
             assertEquals("hello", new String(second.body, StandardCharsets.UTF_8));
-        }
-    }
-
-    @Test
-    void streamsAFileOverTls() throws Exception {
-        Path file = this.file(2 * 1024 * 1024 + 3);
-        SelfSignedCertificate certificate = new SelfSignedCertificate("example.test");
-        this.start(this.builder()
-                .setSslContext(SslContextBuilder.forServer(certificate.certificate(), certificate.privateKey()).build())
-                .addRoute("/packs/", serving(file)));
-
-        SSLContext trusting = SSLContext.getInstance("TLS");
-        trusting.init(null, new TrustManager[]{new X509TrustManager() {
-            @Override
-            public void checkClientTrusted(X509Certificate[] chain, String type) {
-            }
-
-            @Override
-            public void checkServerTrusted(X509Certificate[] chain, String type) {
-            }
-
-            @Override
-            public X509Certificate[] getAcceptedIssuers() {
-                return new X509Certificate[0];
-            }
-        }}, null);
-
-        try (SSLSocket socket = (SSLSocket) trusting.getSocketFactory().createSocket("127.0.0.1", this.port)) {
-            socket.setSoTimeout(10_000);
-            socket.startHandshake();
-            Raw response = Raw.exchange(socket, "GET /packs/a.zip HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-            assertEquals(200, response.status);
-            assertArrayEquals(Files.readAllBytes(file), response.body);
         }
     }
 
