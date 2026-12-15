@@ -40,11 +40,14 @@ import java.util.Base64;
  * @param displayName   The Xbox gamertag of the player, self asserted under {@link TokenTrust#ANY}
  * @param networkId     The Network ID the player is joining with
  * @param remoteAddress The address the join request came from
+ * @param origin        Where the player reached signaling, such as {@code https://example.com:8080},
+ *                      or null if it joined another way
  * @param client        What the client said about itself in the join request, or null if it said
  *                      nothing usable
  * @param claims        The full set of validated JWT claims, for anything not surfaced above
  */
 public record PlayerInfo(String xuid, String displayName, String networkId, InetSocketAddress remoteAddress,
+                         @Nullable String origin,
                          @Nullable ClientInfo client, JwtClaims claims) {
 
     /**

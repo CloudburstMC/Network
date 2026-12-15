@@ -244,7 +244,7 @@ public class NetherNetDiscoverySignaling implements NetherNetClientSignaling, Ne
                 try {
                     JwtClaims claims = IdentityUtils.validateSdp(offer, trust);
                     player = new PlayerInfo(claims.getClaimValueAsString("xid"),
-                            claims.getClaimValueAsString("xname"), remoteNetworkId, address, null, claims);
+                            claims.getClaimValueAsString("xname"), remoteNetworkId, address, null, null, claims);
                 } catch (Exception e) {
                     log.debug("Dropped LAN join {} from {}, its identity does not hold: {}", connectionId, address,
                             e.toString());

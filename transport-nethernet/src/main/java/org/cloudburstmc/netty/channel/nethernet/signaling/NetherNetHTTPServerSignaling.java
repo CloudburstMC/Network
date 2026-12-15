@@ -57,6 +57,7 @@ import io.netty.handler.ssl.OptionalSslHandler;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.handler.ssl.SslHandler;
+import io.netty.handler.stream.ChunkedWriteHandler;
 import io.netty.handler.timeout.IdleState;
 import io.netty.handler.timeout.IdleStateEvent;
 import io.netty.handler.timeout.IdleStateHandler;
@@ -110,9 +111,11 @@ import java.security.SecureRandom;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -133,6 +136,8 @@ import java.util.function.Function;
  */
 public class NetherNetHTTPServerSignaling implements NetherNetServerSignaling {
     private static final AsciiString FORWARDED_FOR = AsciiString.cached("X-Forwarded-For");
+    private static final AsciiString FORWARDED_PROTO = AsciiString.cached("X-Forwarded-Proto");
+    private static final AsciiString FORWARDED_HOST = AsciiString.cached("X-Forwarded-Host");
     /** Headers signaling sets or that frame the response, see {@link Builder#setResponseHeaders}. */
     private static final Set<String> RESERVED_HEADERS = Set.of("content-length", "content-type", "content-encoding",
             "transfer-encoding", "connection", "keep-alive", "upgrade");
@@ -165,6 +170,8 @@ public class NetherNetHTTPServerSignaling implements NetherNetServerSignaling {
     private volatile MotdProvider motdProvider;
     /** Null when no headers are configured. */
     private final @Nullable ResponseHeaders responseHeaders;
+    /** Sorted longest prefix first. */
+    private final List<Map.Entry<String, HttpRoute>> routes;
 
     private final Random random = new SecureRandom();
     private final Map<String, PendingJoin> pendingAnswers = new ConcurrentHashMap<>();
@@ -216,6 +223,26 @@ public class NetherNetHTTPServerSignaling implements NetherNetServerSignaling {
         this.playerFilter = builder.playerFilter;
         this.motdProvider = builder.motdProvider;
         this.responseHeaders = builder.responseHeaders.isEmpty() ? null : new ResponseHeaders(builder.responseHeaders);
+        List<Map.Entry<String, HttpRoute>> routes = new ArrayList<>(builder.routes.entrySet());
+        routes.sort((a, b) -> Integer.compare(b.getKey().length(), a.getKey().length()));
+        this.routes = List.copyOf(routes);
+    }
+
+    private @Nullable HttpRoute route(String path) {
+        for (Map.Entry<String, HttpRoute> route : this.routes) {
+            if (routeMatches(route.getKey(), path)) {
+                return route.getValue();
+            }
+        }
+        return null;
+    }
+
+    /** A prefix ending in a slash matches anything under it, otherwise the path and its subpaths. */
+    private static boolean routeMatches(String prefix, String path) {
+        if (!path.startsWith(prefix)) {
+            return false;
+        }
+        return path.length() == prefix.length() || prefix.endsWith("/") || path.charAt(prefix.length()) == '/';
     }
 
     @Override
@@ -521,13 +548,14 @@ public class NetherNetHTTPServerSignaling implements NetherNetServerSignaling {
                                                  @Nullable String host, @Nullable ClientInfo client) {
         SourcedAddress sourced = clientAddress == null ? null
                 : new SourcedAddress(clientAddress, AddressSource.HOST, null);
-        return acceptOffer(networkId, sdpOffer, sourced, host, client, null);
+        return acceptOffer(networkId, sdpOffer, sourced, host, null, client, null);
     }
 
-    /** As the public one, with the endpoint the player typed in when its answer should carry it. */
+    /** As the public one, with where the player reached signaling and the endpoint it typed in. */
     private CompletableFuture<String> acceptOffer(String networkId, String sdpOffer,
                                                   @Nullable SourcedAddress sourced, @Nullable String host,
-                                                  @Nullable ClientInfo client, @Nullable InetSocketAddress typed) {
+                                                  @Nullable String origin, @Nullable ClientInfo client,
+                                                  @Nullable InetSocketAddress typed) {
         InetSocketAddress clientAddress = sourced == null ? null : sourced.address();
         // Validation needs the thread that bind starts. Whether a channel is listening is checked
         // once the offer has earned it, so a bad offer is refused for what it is
@@ -566,7 +594,7 @@ public class NetherNetHTTPServerSignaling implements NetherNetServerSignaling {
                 log.debug("Refused the offer from {}: {} ({})", clientAddress, reason, failure.toString());
                 throw new CompletionException(new OfferRejected(JoinRefusal.INVALID_IDENTITY, reason, failure));
             }
-            return admit(networkId, sdpOffer, sourced, host, client, claims, typed);
+            return admit(networkId, sdpOffer, sourced, host, origin, client, claims, typed);
         }, loop).thenCompose(Function.identity());
     }
 
@@ -622,11 +650,11 @@ public class NetherNetHTTPServerSignaling implements NetherNetServerSignaling {
      */
     private CompletableFuture<String> admit(String networkId, String sdpOffer,
                                             @Nullable SourcedAddress sourced, @Nullable String host,
-                                            @Nullable ClientInfo client, JwtClaims claims,
+                                            @Nullable String origin, @Nullable ClientInfo client, JwtClaims claims,
                                             @Nullable InetSocketAddress typed) {
         InetSocketAddress clientAddress = sourced == null ? null : sourced.address();
         PlayerInfo player = new PlayerInfo(claims.getClaimValueAsString("xid"),
-                claims.getClaimValueAsString("xname"), networkId, clientAddress, client, claims);
+                claims.getClaimValueAsString("xname"), networkId, clientAddress, origin, client, claims);
         log.debug("Identity is valid: " + player.displayName() + " (" + player.xuid() + ")");
 
         // Let the user reject the player before we start a connection for them
@@ -805,6 +833,35 @@ public class NetherNetHTTPServerSignaling implements NetherNetServerSignaling {
     }
 
     /**
+     * Where the peer reached signaling, from a trusted proxy's {@code X-Forwarded-Proto} and
+     * {@code X-Forwarded-Host} when it sends them, else the connection and its Host header.
+     */
+    static @Nullable String origin(boolean secure, boolean trustedProxy, HttpHeaders headers) {
+        String scheme = secure ? "https" : "http";
+        String host = headers.get(HttpHeaderNames.HOST);
+        if (trustedProxy) {
+            String proto = firstForwarded(headers.get(FORWARDED_PROTO));
+            if ("https".equalsIgnoreCase(proto) || "http".equalsIgnoreCase(proto)) {
+                scheme = proto.toLowerCase(Locale.ROOT);
+            }
+            String forwardedHost = firstForwarded(headers.get(FORWARDED_HOST));
+            if (forwardedHost != null) {
+                host = forwardedHost;
+            }
+        }
+        return host == null || host.isBlank() ? null : scheme + "://" + host.trim();
+    }
+
+    /** The first hop's value: a spoofed one only misleads the client about its own server. */
+    private static @Nullable String firstForwarded(@Nullable String value) {
+        if (value == null) {
+            return null;
+        }
+        String first = value.split(",", 2)[0].trim();
+        return first.isEmpty() ? null : first;
+    }
+
+    /**
      * An address literal only. Resolving a name here would block this event loop on DNS and let
      * the header stand for whatever the answer happened to be.
      */
@@ -865,6 +922,7 @@ public class NetherNetHTTPServerSignaling implements NetherNetServerSignaling {
             if (responseHeaders != null) {
                 p.addLast(responseHeaders);
             }
+            p.addLast(new ChunkedWriteHandler());
             p.addLast(new UnreadAnswersGuard());
             p.addLast(new HttpObjectAggregator(8 * 1024));
             p.addLast(new HttpLoggingHandler(log, (ctx, req) -> {
@@ -872,7 +930,7 @@ public class NetherNetHTTPServerSignaling implements NetherNetServerSignaling {
                 return client.via() == null ? client.address() : client.address() + " via " + client.via();
             }));
             // A kept connection that goes quiet is one nobody will come back to
-            p.addLast(new IdleStateHandler(IDLE_SECONDS, 0, 0));
+            p.addLast(new IdleStateHandler(true, 0, 0, IDLE_SECONDS, TimeUnit.SECONDS));
             p.addLast(new SignalingHandler());
         }
     }
@@ -957,7 +1015,18 @@ public class NetherNetHTTPServerSignaling implements NetherNetServerSignaling {
             }
 
             if (!path.startsWith("/v1/join/")) {
-                respondEmptyWithStatus(ctx, HttpResponseStatus.NOT_FOUND, keepAlive);
+                HttpRoute route = route(path);
+                if (route == null) {
+                    respondEmptyWithStatus(ctx, HttpResponseStatus.NOT_FOUND, keepAlive);
+                    return;
+                }
+                HttpExchange exchange = new HttpExchange(ctx, req, path, parameters(uri), remoteAddress, keepAlive);
+                try {
+                    route.handle(exchange);
+                } catch (Exception e) {
+                    log.error("HTTP route for {} failed", path, e);
+                    exchange.respondIfUnanswered(HttpResponseStatus.INTERNAL_SERVER_ERROR);
+                }
                 return;
             }
 
@@ -979,7 +1048,9 @@ public class NetherNetHTTPServerSignaling implements NetherNetServerSignaling {
 
             ClientInfo client = ClientInfo.fromQuery(parameters(uri));
             InetSocketAddress typed = typedEndpoint(ctx, host);
-            acceptOffer(networkId, sdpOffer, sourced, host, client, typed).whenComplete((sdpAnswer, failure) -> {
+            boolean trusted = forwardedForProxies.contains((InetSocketAddress) ctx.channel().remoteAddress());
+            String origin = origin(ctx.pipeline().get(SslHandler.class) != null, trusted, req.headers());
+            acceptOffer(networkId, sdpOffer, sourced, host, origin, client, typed).whenComplete((sdpAnswer, failure) -> {
                 if (!ctx.channel().isActive()) {
                     return; // The peer left while the join was in flight
                 }
@@ -1040,7 +1111,7 @@ public class NetherNetHTTPServerSignaling implements NetherNetServerSignaling {
 
         @Override
         public void userEventTriggered(ChannelHandlerContext ctx, Object event) {
-            if (event instanceof IdleStateEvent idle && idle.state() == IdleState.READER_IDLE) {
+            if (event instanceof IdleStateEvent idle && idle.state() == IdleState.ALL_IDLE) {
                 ctx.close(); // Routine, so it closes without the noise of an exception
                 return;
             }
@@ -1087,6 +1158,7 @@ public class NetherNetHTTPServerSignaling implements NetherNetServerSignaling {
         private PlayerFilter playerFilter = (host, player) -> null;
         private MotdProvider motdProvider = (host, remoteAddress, client) -> PongData.DEFAULT;
         private HttpHeaders responseHeaders = new DefaultHttpHeaders();
+        private final Map<String, HttpRoute> routes = new LinkedHashMap<>();
 
         /**
          * Sets the identity used to sign SDP answers. Required.
@@ -1494,6 +1566,28 @@ public class NetherNetHTTPServerSignaling implements NetherNetServerSignaling {
                 });
             }
             this.responseHeaders = validated;
+            return this;
+        }
+
+        /**
+         * Serves a path prefix with a custom route. The longest matching prefix wins.
+         *
+         * @param pathPrefix The path to serve, starting with a slash
+         * @param route      The route to serve it with
+         * @return This builder
+         * @throws IllegalArgumentException If the prefix is invalid, under {@code /v1/join}, or taken
+         */
+        public Builder addRoute(String pathPrefix, HttpRoute route) {
+            Objects.requireNonNull(route, "route");
+            if (pathPrefix == null || !pathPrefix.startsWith("/")) {
+                throw new IllegalArgumentException("A route's prefix must start with a slash");
+            }
+            if (routeMatches("/v1/join", pathPrefix)) {
+                throw new IllegalArgumentException("Signaling serves " + pathPrefix + " itself");
+            }
+            if (this.routes.putIfAbsent(pathPrefix, route) != null) {
+                throw new IllegalArgumentException("A route for " + pathPrefix + " was already added");
+            }
             return this;
         }
 
