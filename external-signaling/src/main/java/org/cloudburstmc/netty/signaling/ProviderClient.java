@@ -544,6 +544,7 @@ public final class ProviderClient implements AutoCloseable {
     private boolean started;
     private boolean closed;
     private boolean scheduledCheckIns;
+    private long checkInLeaseDeadline;
     /** The registration is no longer this process's, so it stops without draining or deregistering. */
     private boolean fenced;
     private Boolean lastReportedGameOutcomes;
@@ -583,6 +584,7 @@ public final class ProviderClient implements AutoCloseable {
     private List<AdmissionKey> installedAdmissionKeys = List.of();
     private ProviderTransport.HostProfileSnapshot diagnosticInstalledSnapshot;
     private long diagnosticInstalledDeadline, diagnosticInstalledExpiresAt;
+    private StartupDiagnosticWindow startupWindow;
     private JsonObject lastHeartbeat = new JsonObject();
     private ServerStatus lastReportedStatus;
     private Health lastReportedHealth;
@@ -801,6 +803,11 @@ public final class ProviderClient implements AutoCloseable {
             }
         } catch (Exception e) {
             heartbeatFailed(e);
+        }
+        if (startupWindow != null && diagnosticInstalledSnapshot != null
+                && (diagnosticInstalledDeadline - System.nanoTime() <= 0
+                || System.currentTimeMillis() >= diagnosticInstalledExpiresAt)) {
+            closeStartupDiagnostics();
         }
         // A heartbeat can stop the client, for example when its registration is gone
         if (started && System.nanoTime() >= nextOutcomes) {
@@ -1361,6 +1368,9 @@ public final class ProviderClient implements AutoCloseable {
                     profileSnapshot.requireCurrent();
                     var data = new JsonObject();
                     data.addProperty("diagnostics", diagnosticsAdvertised);
+                    if (config.diagnosticAdmission()) {
+                        data.addProperty("startupDiagnostics", true);
+                    }
                     data.addProperty("candidateRevision", profileSnapshot.candidateRevision());
                     JsonArray probes = profileSnapshot.probeCandidates();
                     if (!probes.equals(profile.getAsJsonArray("candidates"))) {
@@ -1517,6 +1527,11 @@ public final class ProviderClient implements AutoCloseable {
             }
             if (response.has("checkIn")) {
                 CheckInSchedule schedule = CheckInSchedule.parse(response);
+                // A host can come back online without replacing its listener or registration.
+                if (scheduledCheckIns && requestStarted - checkInLeaseDeadline >= 0) {
+                    startupWindow = null;
+                }
+                checkInLeaseDeadline = requestStarted + TimeUnit.MILLISECONDS.toNanos(schedule.leaseMillis());
                 scheduledCheckIns = true;
                 minUpdateIntervalMs = schedule.minUpdateIntervalMillis();
                 nextHeartbeat = requestStarted + TimeUnit.MILLISECONDS.toNanos(schedule.afterMillis());
@@ -1549,15 +1564,9 @@ public final class ProviderClient implements AutoCloseable {
                             requestStarted,
                             diagnosticSuccessMillis,
                             diagnosticSuccessNanos);
-                    if (!diagnosticsAdvertised) {
+                    if (!diagnosticsAdvertised && diagnosticInstalledSnapshot != null) {
                         again = true;
                     }
-                    long remaining = Math.max(0, diagnosticInstalledDeadline - System.nanoTime());
-                    long lead = Math.min(TimeUnit.SECONDS.toNanos(60), remaining / 5);
-                    nextHeartbeat =
-                            Math.min(
-                                    nextHeartbeat,
-                                    Math.max(nextStatusUpdate, diagnosticInstalledDeadline - lead));
                 }
                 var ownedAssistance = assistedAuthority;
                 if (ownedAssistance != null) {
@@ -1641,21 +1650,23 @@ public final class ProviderClient implements AutoCloseable {
         return true;
     }
 
+    /** The extension envelope has already passed ProtocolExtensions.validate. */
+    private static JsonObject connectivityData(JsonObject response) {
+        JsonObject extensions = response.getAsJsonObject("extensions");
+        JsonObject extension = extensions == null ? null : extensions.getAsJsonObject(CONNECTIVITY_EXTENSION);
+        if (extension == null || extension.get("version").getAsInt() != 1) {
+            return null;
+        }
+        return extension.getAsJsonObject("data");
+    }
+
     private void reportConnectivityFeedback(
             ProviderTransport.HostProfileSnapshot snapshot, JsonObject response) {
-        if (snapshot.candidateRevision() < 1 || !response.has("extensions")) {
+        JsonObject data = connectivityData(response);
+        if (snapshot.candidateRevision() < 1 || data == null) {
             return;
         }
         try {
-            JsonObject extensions = response.getAsJsonObject("extensions");
-            if (!extensions.has(CONNECTIVITY_EXTENSION)) {
-                return;
-            }
-            JsonObject extension = extensions.getAsJsonObject(CONNECTIVITY_EXTENSION);
-            if (extension.get("version").getAsInt() != 1) {
-                return;
-            }
-            JsonObject data = extension.getAsJsonObject("data");
             if (!data.has("checks")
                     || data.get("candidateRevision").getAsBigDecimal().longValueExact()
                             != snapshot.candidateRevision()) {
@@ -1777,6 +1788,43 @@ public final class ProviderClient implements AutoCloseable {
         }
     }
 
+    /** A recovered registration can keep the same listener, so compare the full admission context. */
+    record StartupDiagnosticWindow(DiagnosticAdmissionCodec.Context context, long deadlineNanos) {
+        long bound(DiagnosticAdmissionCodec.Context current, long proposed) {
+            if (context.equals(current) && deadlineNanos - proposed < 0) {
+                return deadlineNanos;
+            }
+            return proposed;
+        }
+    }
+
+    /** A present but invalid window grants no permission. */
+    static long startupLeaseMillis(JsonObject data, long revision) {
+        if (!(data.get("candidateRevision") instanceof JsonPrimitive candidate) || !candidate.isNumber()
+                || !(data.get("startupDiagnostics") instanceof JsonObject window)
+                || !(window.get("leaseMillis") instanceof JsonPrimitive lease) || !lease.isNumber()) {
+            return 0;
+        }
+        try {
+            long millis = lease.getAsBigDecimal().longValueExact();
+            if (candidate.getAsBigDecimal().longValueExact() == revision
+                    && millis > 0 && millis <= DIAGNOSTIC_VALIDITY_MILLIS) {
+                return millis;
+            }
+        } catch (ArithmeticException | NumberFormatException malformed) {
+            return 0;
+        }
+        return 0;
+    }
+
+    private void closeStartupDiagnostics() {
+        try {
+            disableDiagnosticAdmission();
+        } catch (Exception failure) {
+            diagnostics.failed(ProviderLog.Operation.DIAGNOSTIC_ADMISSION, safeFailure(failure));
+        }
+    }
+
     private void configureDiagnosticAdmission(
             ProviderTransport.HostProfileSnapshot snapshot,
             JsonObject response,
@@ -1784,6 +1832,8 @@ public final class ProviderClient implements AutoCloseable {
             long successMillis,
             long successNanos)
             throws Exception {
+        JsonObject data = connectivityData(response);
+        boolean startupOnly = data != null && data.has("startupDiagnostics");
         try {
             if (closing.get() || closed || !hostState.equals("serving")) {
                 throw new IOException("Diagnostic host no longer serving");
@@ -1812,6 +1862,25 @@ public final class ProviderClient implements AutoCloseable {
                                     .get("incarnation")
                                     .getAsString(),
                             state.get("generation").getAsLong());
+            if (startupOnly) {
+                long leaseMillis = startupLeaseMillis(data, snapshot.candidateRevision());
+                long proposed = requestStartedNanos + TimeUnit.MILLISECONDS.toNanos(leaseMillis);
+                if (proposed - deadline < 0) {
+                    deadline = proposed;
+                }
+                if (startupWindow != null) {
+                    deadline = startupWindow.bound(context, deadline);
+                }
+                long remaining = TimeUnit.NANOSECONDS.toMillis(deadline - successNanos);
+                if (remaining <= 0) {
+                    if (diagnosticInstalledSnapshot != null) {
+                        closeStartupDiagnostics();
+                    }
+                    return;
+                }
+                expiresAt = successMillis + remaining;
+                startupWindow = new StartupDiagnosticWindow(context, deadline);
+            }
             var keys =
                     installedAdmissionKeys.stream()
                             .map(
@@ -1876,9 +1945,21 @@ public final class ProviderClient implements AutoCloseable {
             diagnosticInstalledSnapshot = snapshot;
             diagnosticInstalledDeadline = deadline;
             diagnosticInstalledExpiresAt = expiresAt;
+            diagnostics.recovered(ProviderLog.Operation.DIAGNOSTIC_ADMISSION);
+            if (!startupOnly) {
+                // Only legacy providers require renewal ahead of the next scheduled check-in.
+                long remaining = Math.max(0, deadline - System.nanoTime());
+                long lead = Math.min(TimeUnit.SECONDS.toNanos(60), remaining / 5);
+                nextHeartbeat = Math.min(nextHeartbeat, Math.max(nextStatusUpdate, deadline - lead));
+            }
         } catch (Exception failure) {
-            disableDiagnosticAdmission();
-            throw failure;
+            if (!startupOnly) {
+                disableDiagnosticAdmission();
+                throw failure;
+            }
+            // An optional installation failure must not back off the accepted heartbeat.
+            closeStartupDiagnostics();
+            diagnostics.failed(ProviderLog.Operation.DIAGNOSTIC_ADMISSION, safeFailure(failure));
         }
     }
 

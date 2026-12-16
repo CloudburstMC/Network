@@ -3,6 +3,7 @@ package org.cloudburstmc.netty.signaling;
 import com.google.gson.*;
 import io.netty.handler.ssl.util.SelfSignedCertificate;
 import org.cloudburstmc.netty.signaling.admission.AdmissionKey;
+import org.cloudburstmc.netty.signaling.diagnostic.DiagnosticAdmissionCodec;
 import org.cloudburstmc.netty.signaling.diagnostic.DiagnosticHostPolicy;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
@@ -13,6 +14,8 @@ import java.nio.file.*;
 import java.security.KeyStore;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.IntSupplier;
 import static org.junit.jupiter.api.Assertions.*;
 
 /** Real ordinary HTTPS heartbeat; the transport seam only observes local policy application. */
@@ -39,6 +42,7 @@ class ProviderDiagnosticsTest {
                 new CopyOnWriteArrayList<>();
         volatile int disabled;
         volatile boolean srflx;
+        volatile boolean refuseDiagnostics;
         List<AdmissionKey> keys;
 
         public boolean supportsDiagnosticAdmission() {
@@ -115,6 +119,10 @@ class ProviderDiagnosticsTest {
 
         public CompletionStage<Void> configureDiagnostics(
                 DiagnosticHostPolicy policy, long deadlineNanos) {
+            if (refuseDiagnostics) {
+                return CompletableFuture.failedFuture(
+                        new IllegalStateException("fixture diagnostic installation unavailable"));
+            }
             if (policy.endpoints().stream()
                     .anyMatch(endpoint -> endpoint.candidateRevision() != revision)) {
                 return CompletableFuture.failedFuture(
@@ -158,6 +166,11 @@ class ProviderDiagnosticsTest {
 
         ProviderClient client(Path directory, Transport transport, boolean enabled, String method)
                 throws Exception {
+            return client(directory, transport, enabled, method, () -> 0);
+        }
+
+        ProviderClient client(Path directory, Transport transport, boolean enabled, String method,
+                IntSupplier players) throws Exception {
             var config =
                     ProviderClient.Configuration.builder(URI.create(provider.origin))
                             .label("Diagnostics")
@@ -170,7 +183,8 @@ class ProviderDiagnosticsTest {
                     new ProviderStateStore(directory),
                     transport,
                     () -> null,
-                    () -> new ProviderClient.Health(true, 10, ProviderClientTest.SOFTWARE, ProviderClientTest.connected(0)),
+                    () -> new ProviderClient.Health(true, 10, ProviderClientTest.SOFTWARE,
+                            ProviderClientTest.connected(players.getAsInt())),
                     ignored -> {});
         }
 
@@ -232,8 +246,9 @@ class ProviderDiagnosticsTest {
                 assertEquals(Set.of("version", "critical", "data"), extension.keySet());
                 var data = extension.getAsJsonObject("data");
                 assertEquals(
-                        Set.of("diagnostics", "candidateRevision", "method"),
+                        Set.of("diagnostics", "candidateRevision", "method", "startupDiagnostics"),
                         data.keySet());
+                assertTrue(data.get("startupDiagnostics").getAsBoolean());
                 assertEquals("defined", data.get("method").getAsString());
                 assertEquals(1, data.get("candidateRevision").getAsLong());
                 int applications = transport.policies.size();
@@ -667,6 +682,170 @@ class ProviderDiagnosticsTest {
                 client.stop().toCompletableFuture().get(10, TimeUnit.SECONDS);
             }
         }
+    }
+
+    @Test
+    void diagnosticDeadlineBelongsToOneGenerationAndListener() {
+        String origin = "https://provider.example";
+        String listener = "ab".repeat(16);
+        var first = new DiagnosticAdmissionCodec.Context(origin, "host", listener, 1);
+        var recovered = new DiagnosticAdmissionCodec.Context(origin, "host", listener, 2);
+        var replacement = new DiagnosticAdmissionCodec.Context(origin, "host", "cd".repeat(16), 1);
+        var window = new ProviderClient.StartupDiagnosticWindow(first, 100);
+        assertEquals(100, window.bound(first, 200));
+        assertEquals(80, window.bound(first, 80));
+        assertEquals(200, window.bound(recovered, 200));
+        assertEquals(200, window.bound(replacement, 200));
+    }
+
+    @Test
+    void malformedOrMismatchedStartupLeaseClosesAdmission() {
+        var data = startupDiagnosticResponse(300000).getAsJsonObject(NAMESPACE).getAsJsonObject("data");
+        assertEquals(300000, ProviderClient.startupLeaseMillis(data, 1));
+        assertEquals(0, ProviderClient.startupLeaseMillis(data, 2));
+        var window = data.getAsJsonObject("startupDiagnostics");
+        for (String invalid : List.of("0", "-1", "300001", "1.5", "\"100\"", "null", "{}")) {
+            window.add("leaseMillis", JsonParser.parseString(invalid));
+            assertEquals(0, ProviderClient.startupLeaseMillis(data, 1), invalid);
+        }
+        data.add("startupDiagnostics", JsonNull.INSTANCE);
+        assertEquals(0, ProviderClient.startupLeaseMillis(data, 1));
+    }
+
+    @Test
+    @Timeout(30)
+    void negotiatedWindowExpiresLocallyAndRepeatedRepliesCannotExtendIt() throws Exception {
+        try (var f = new Fixture()) {
+            f.provider.checkInMillis = 120000;
+            f.provider.extensionMetadata = startupDiagnosticResponse(4500);
+            var transport = new Transport();
+            var players = new AtomicInteger();
+            var client = f.client(directory, transport, true, "defined", players::get);
+            try {
+                client.start().get(20, TimeUnit.SECONDS);
+                long initialDeadline = transport.deadline;
+                assertTrue(initialDeadline - System.nanoTime() > 0);
+                var startupBodies = f.provider.heartbeatBodies.stream()
+                        .map(JsonParser::parseString)
+                        .map(JsonElement::getAsJsonObject)
+                        .filter(body -> body.has("extensions"))
+                        .map(ProviderDiagnosticsTest::connectivityData)
+                        .toList();
+                assertEquals(2, startupBodies.size());
+                assertTrue(startupBodies.get(0).get("startupDiagnostics").getAsBoolean());
+                assertFalse(startupBodies.get(0).get("diagnostics").getAsBoolean());
+                assertTrue(startupBodies.get(1).get("diagnostics").getAsBoolean());
+                f.provider.extensionMetadata = startupDiagnosticResponse(-1);
+                int revocations = transport.disabled;
+                client.readiness().get(10, TimeUnit.SECONDS);
+                assertTrue(transport.disabled > revocations);
+                f.provider.extensionMetadata = startupDiagnosticResponse(240000);
+                client.readiness().get(10, TimeUnit.SECONDS);
+                assertTrue(transport.deadline - initialDeadline <= 0);
+                int accepted = f.provider.heartbeats;
+                int disabled = transport.disabled;
+                await(() -> transport.disabled > disabled);
+                assertEquals(accepted, f.provider.heartbeats,
+                        "Local diagnostic expiry must not send a heartbeat");
+                players.set(1);
+                await(() -> f.provider.heartbeats > accepted);
+                assertFalse(connectivityData(f.provider.lastHeartbeat).get("diagnostics").getAsBoolean());
+                assertEquals(1, f.provider.lastHeartbeat.getAsJsonObject("connectedPlayers").get("count").getAsInt());
+                assertEquals(accepted + 1, f.provider.heartbeats,
+                        "An expired window cannot reopen through another positive reply");
+            } finally {
+                client.stop().toCompletableFuture().get(10, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    void providerCanRequestAnotherCheckAfterTheHostGoesOffline() throws Exception {
+        try (var f = new Fixture()) {
+            f.provider.checkInMillis = 1000;
+            f.provider.checkInGraceMillis = 500;
+            f.provider.extensionMetadata = startupDiagnosticResponse(1000);
+            var transport = new Transport();
+            var client = f.client(directory, transport, true, "defined");
+            try {
+                client.start().get(20, TimeUnit.SECONDS);
+                long firstDeadline = transport.deadline;
+                f.provider.failHeartbeats = 10;
+                Thread.sleep(2000);
+                f.provider.extensionMetadata = startupDiagnosticResponse(60000);
+                f.provider.failHeartbeats = 0;
+                client.readiness().get(10, TimeUnit.SECONDS);
+                assertTrue(transport.deadline > firstDeadline);
+                assertTrue(connectivityData(f.provider.lastHeartbeat).get("diagnostics").getAsBoolean());
+            } finally {
+                client.stop().toCompletableFuture().get(10, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    void closedWindowLeavesLivenessInForceAndAnOmittedWindowRestoresLegacyBehavior()
+            throws Exception {
+        try (var f = new Fixture()) {
+            f.provider.checkInMillis = 120000;
+            f.provider.extensionMetadata = startupDiagnosticResponse(0);
+            var transport = new Transport();
+            var client = f.client(directory, transport, true, "defined");
+            try {
+                client.start().get(20, TimeUnit.SECONDS);
+                assertTrue(transport.policies.isEmpty());
+                assertFalse(connectivityData(f.provider.lastHeartbeat).get("diagnostics").getAsBoolean());
+                JsonObject report = client.readiness().get(10, TimeUnit.SECONDS);
+                assertTrue(report.getAsJsonObject("readiness").get("routable").getAsBoolean());
+                assertEquals(120000, report.getAsJsonObject("checkIn").get("afterMillis").getAsLong());
+                f.provider.extensionMetadata = null;
+                int before = f.provider.heartbeats;
+                client.readiness().get(10, TimeUnit.SECONDS);
+                assertEquals(before + 2, f.provider.heartbeats);
+                assertTrue(connectivityData(f.provider.lastHeartbeat).get("diagnostics").getAsBoolean());
+            } finally {
+                client.stop().toCompletableFuture().get(10, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    void negotiatedDiagnosticInstallationFailureKeepsAcceptedLiveness() throws Exception {
+        try (var f = new Fixture()) {
+            f.provider.checkInMillis = 120000;
+            f.provider.extensionMetadata = startupDiagnosticResponse(60000);
+            var transport = new Transport();
+            transport.refuseDiagnostics = true;
+            var client = f.client(directory, transport, true, "defined");
+            try {
+                client.start().get(20, TimeUnit.SECONDS);
+                int before = f.provider.heartbeats;
+                JsonObject reply = client.readiness().get(10, TimeUnit.SECONDS);
+                assertTrue(reply.getAsJsonObject("readiness").get("routable").getAsBoolean());
+                assertEquals(120000, reply.getAsJsonObject("checkIn").get("afterMillis").getAsLong());
+                assertEquals(before + 1, f.provider.heartbeats);
+                assertFalse(connectivityData(f.provider.lastHeartbeat).get("diagnostics").getAsBoolean());
+                assertTrue(transport.policies.isEmpty());
+            } finally {
+                client.stop().toCompletableFuture().get(10, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    private static JsonObject startupDiagnosticResponse(long leaseMillis) {
+        // A provider may still include the old hint. It must not trigger another heartbeat.
+        return JsonParser.parseString("""
+                {"dev.opencollab.nxs.connectivity":{"version":1,"critical":false,"data":{
+                  "candidateRevision":1,"startupDiagnostics":{"leaseMillis":%d,"feedbackAfterMillis":1200}
+                }}}
+                """.formatted(leaseMillis)).getAsJsonObject();
+    }
+
+    private static JsonObject connectivityData(JsonObject heartbeat) {
+        return heartbeat.getAsJsonObject("extensions").getAsJsonObject(NAMESPACE).getAsJsonObject("data");
     }
 
     @Test

@@ -60,3 +60,19 @@ minutes, bounded by the check-in lease, key retirement and mapping expiry. Repor
 offers may remain diagnostic targets; assisted-only families need no published
 player candidate. Retries cannot extend authority; drain/close disable diagnostics.
 See [diagnostics](diagnostic-v1.md) for admission, signatures and the exchange.
+
+## Startup-only diagnostics
+
+A host with diagnostic admission enabled may also send `startupDiagnostics:true`.
+A provider that only probes at startup echoes `candidateRevision` and returns
+`startupDiagnostics:{"leaseMillis":300000}` with the remaining time in milliseconds.
+The host counts from when it sent the heartbeat. The deadline can only shorten
+while the same registration generation and listener stay online. After the
+check-in lease lapses, a provider may grant a new check on reconnection.
+Zero, an invalid duration or a mismatched revision closes permission. Omission
+keeps legacy renewal.
+
+The host confirms installation immediately with `diagnostics:true`, then lets
+permission expire locally. It collects results on ordinary heartbeats. Providers
+that need timely feedback should set `checkIn.afterMillis` before results expire.
+Player updates and assisted joins keep their existing schedules.
