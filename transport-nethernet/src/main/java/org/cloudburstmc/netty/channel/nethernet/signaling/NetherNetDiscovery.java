@@ -29,6 +29,7 @@ import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoop;
 import io.netty.channel.EventLoopGroup;
+import io.netty.channel.FixedRecvByteBufAllocator;
 import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.DatagramPacket;
@@ -54,6 +55,11 @@ public class NetherNetDiscovery extends SimpleChannelInboundHandler<DatagramPack
      * candidates, runs on to the end of the packet.
      */
     static final int MAX_DECLARED_SIGNAL_LENGTH = 1140;
+    /**
+     * Room for the largest UDP datagram. Netty reads datagrams into 2048 bytes by default, which cuts off a
+     * long offer, and a cut-off packet fails decryption.
+     */
+    private static final int MAX_DATAGRAM_LENGTH = 65_535;
     /** How long a peer's address is kept after its last packet. Clients ask every 2 seconds. */
     private static final long PEER_TTL_SECONDS = 30;
     /** Far more peers than a network holds, so packets anyone can craft cannot grow the table without end. */
@@ -98,6 +104,7 @@ public class NetherNetDiscovery extends SimpleChannelInboundHandler<DatagramPack
             this.channel = new Bootstrap().group(group)
                     .channel(NioDatagramChannel.class)
                     .option(ChannelOption.SO_BROADCAST, true)
+                    .option(ChannelOption.RCVBUF_ALLOCATOR, new FixedRecvByteBufAllocator(MAX_DATAGRAM_LENGTH))
                     .handler(this)
                     .bind(address).sync().channel();
         } catch (InterruptedException e) {
@@ -284,8 +291,9 @@ public class NetherNetDiscovery extends SimpleChannelInboundHandler<DatagramPack
             return;
         }
 
-        int length = len < MAX_DECLARED_SIGNAL_LENGTH ? len : data.readableBytes();
-        String messageData = data.readCharSequence(length, StandardCharsets.UTF_8).toString();
+        // The signal runs to the end of the packet. Senders declare at most 1140 bytes, and iOS hosts declare
+        // fewer than they send, leaving out the end of their answer.
+        String messageData = data.readCharSequence(data.readableBytes(), StandardCharsets.UTF_8).toString();
         if ("Ping".equals(messageData)) {
             return;
         }
