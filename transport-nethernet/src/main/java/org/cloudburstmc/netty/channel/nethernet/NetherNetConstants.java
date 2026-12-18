@@ -40,6 +40,8 @@ public class NetherNetConstants {
     public static final int ID_DISCOVERY_REQUEST = 0x00;
     public static final int ID_DISCOVERY_RESPONSE = 0x01;
     public static final int ID_DISCOVERY_MESSAGE = 0x02;
+    public static final int ID_DISCOVERY_RELIABLE = 0x03;
+    public static final int ID_DISCOVERY_ACKNOWLEDGEMENT = 0x04;
 
     // WebRTC Negotiation Message Types
     public static final String RTC_NEGOTIATION_CONNECT_REQUEST = "CONNECTREQUEST";
@@ -118,7 +120,7 @@ public class NetherNetConstants {
         int len = packet.readableBytes() + 2;
         ByteBuf payload = Unpooled.buffer(len);
         // Capped as clients and BDS declare it, with the whole packet following anyway
-        payload.writeShortLE(Math.min(len, MAX_DECLARED_DISCOVERY_LENGTH));
+        payload.writeShortLE(declaredDiscoveryLength(len));
         payload.writeBytes(packet);
 
         byte[] payloadBytes = new byte[payload.readableBytes()];
@@ -143,6 +145,14 @@ public class NetherNetConstants {
         result.readBytes(out);
         result.release();
         return out;
+    }
+
+    /**
+     * Gives the length a discovery packet should declare for {@code length} bytes.
+     * It's capped, but that's fine since readers take the whole packet anyway.
+     */
+    public static int declaredDiscoveryLength(int length) {
+        return Math.min(length, MAX_DECLARED_DISCOVERY_LENGTH);
     }
 
     /**
