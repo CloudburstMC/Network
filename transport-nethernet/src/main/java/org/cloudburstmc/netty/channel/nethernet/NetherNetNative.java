@@ -32,6 +32,10 @@ public final class NetherNetNative {
      */
     static final SctpSettings SCTP_SETTINGS = SctpSettings.builder()
             .minRetransmitTimeoutMs(400)
+            // At the 400 ms floor the last retry was at 12.4 s. A sixth retry at 20.4 s
+            // can recover a temporary interruption. Limit the final wait to eight seconds.
+            .maxRetransmitTimeoutMs(8000)
+            .maxRetransmitAttempts(6)
             .build();
 
     private static boolean initialized;
