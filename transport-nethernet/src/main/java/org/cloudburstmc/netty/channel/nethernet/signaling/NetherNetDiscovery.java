@@ -189,8 +189,8 @@ public class NetherNetDiscovery extends SimpleChannelInboundHandler<DatagramPack
     }
 
     /**
-     * Sends a signal to {@code recipient}. Peers that talk reliable to us get it reliably,
-     * everyone else gets a plain message so older clients keep working.
+     * Sends a signal to {@code recipient}. Reliable peers get signals within the declared
+     * length limit reliably. Legacy peers and oversized signals use a plain message.
      */
     public void sendSignal(InetSocketAddress recipient, long targetNetworkId, String data) {
         ByteBuf buf = Unpooled.buffer();
@@ -202,7 +202,8 @@ public class NetherNetDiscovery extends SimpleChannelInboundHandler<DatagramPack
         buf.writeIntLE(Math.min(dataBytes.length, MAX_DECLARED_SIGNAL_LENGTH));
         buf.writeBytes(dataBytes);
 
-        if (!reliablePeers.containsKey(targetNetworkId)) {
+        // A physical Switch did not acknowledge an oversized wrapped CONNECTRESPONSE.
+        if (dataBytes.length > MAX_DECLARED_SIGNAL_LENGTH || !reliablePeers.containsKey(targetNetworkId)) {
             sendPacket(buf, recipient);
             return;
         }

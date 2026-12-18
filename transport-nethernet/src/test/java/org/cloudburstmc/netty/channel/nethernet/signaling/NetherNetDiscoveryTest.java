@@ -163,6 +163,80 @@ public class NetherNetDiscoveryTest {
         }
     }
 
+    @Test
+    void aReliablePeerGetsOversizedSignalsUnwrapped() throws Exception {
+        NetherNetDiscovery server = new NetherNetDiscovery(1);
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (DatagramSocket peer = new DatagramSocket(new InetSocketAddress(loopback, 0))) {
+            peer.setSoTimeout(5000);
+            server.bind(new InetSocketAddress(loopback, 0));
+            InetSocketAddress peerAddress = (InetSocketAddress) peer.getLocalSocketAddress();
+
+            // Announce the peer with a normal reliable Ping and wait for its acknowledgement.
+            ByteBuf ping = Unpooled.buffer();
+            byte[] datagram;
+            try {
+                ping.writeShortLE(NetherNetConstants.ID_DISCOVERY_RELIABLE).writeLongLE(2)
+                        .writeBoolean(true).writeZero(7);
+                ping.writeLongLE(1).writeLongLE(3).writeLongLE(1);
+                ping.writeShortLE(2 + 2 + 8 + 8 + 8 + 4 + 4);
+                ping.writeShortLE(NetherNetConstants.ID_DISCOVERY_MESSAGE).writeLongLE(2)
+                        .writeBoolean(true).writeZero(7);
+                ping.writeLongLE(1).writeIntLE(4).writeCharSequence("Ping", StandardCharsets.UTF_8);
+                datagram = NetherNetConstants.encryptDiscoveryPacket(ping);
+            } finally {
+                ping.release();
+            }
+            peer.send(new DatagramPacket(datagram, datagram.length, server.localAddress()));
+            ByteBuf ack = receiveDiscoveryPacket(peer);
+            try {
+                assertEquals(NetherNetConstants.ID_DISCOVERY_ACKNOWLEDGEMENT, ack.readUnsignedShortLE());
+            } finally {
+                ack.release();
+            }
+
+            int limit = NetherNetDiscovery.MAX_DECLARED_SIGNAL_LENGTH;
+            // Use multibyte text so the test distinguishes UTF-8 bytes from character count.
+            String atLimit = "é".repeat(limit / 2);
+            String overLimit = atLimit + "a";
+            server.sendSignal(peerAddress, 2, overLimit);
+
+            ByteBuf plain = receiveDiscoveryPacket(peer);
+            try {
+                assertEquals(NetherNetConstants.ID_DISCOVERY_MESSAGE, plain.readUnsignedShortLE());
+                assertEquals(1, plain.readLongLE());
+                assertTrue(plain.readBoolean(), "the header flag should still be set");
+                plain.skipBytes(7);
+                assertEquals(2, plain.readLongLE());
+                assertEquals(limit, plain.readIntLE());
+                assertEquals(overLimit, plain.toString(StandardCharsets.UTF_8));
+            } finally {
+                plain.release();
+            }
+
+            server.sendSignal(peerAddress, 2, atLimit);
+            ByteBuf wrapped = receiveDiscoveryPacket(peer);
+            try {
+                assertEquals(NetherNetConstants.ID_DISCOVERY_RELIABLE, wrapped.readUnsignedShortLE());
+            } finally {
+                wrapped.release();
+            }
+        } finally {
+            server.close();
+        }
+    }
+
+    private static ByteBuf receiveDiscoveryPacket(DatagramSocket peer) throws Exception {
+        DatagramPacket packet = new DatagramPacket(new byte[4096], 4096);
+        peer.receive(packet);
+        ByteBuf wire = Unpooled.wrappedBuffer(packet.getData(), 0, packet.getLength());
+        try {
+            return NetherNetConstants.decryptDiscoveryPacket(wire);
+        } finally {
+            wire.release();
+        }
+    }
+
     /** An offer listing as many candidates as a host with VPNs and container bridges does. */
     private static String longOffer() {
         StringBuilder offer = new StringBuilder("v=0\r\ns=-\r\nt=0 0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n");
